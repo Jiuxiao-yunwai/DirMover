@@ -46,6 +46,8 @@ pub struct MoveRecord {
     pub backup_path: Option<String>,
     pub created_at_utc: DateTime<Utc>,
     #[serde(default)]
+    pub source_identity: Option<(u64, u64)>,
+    #[serde(default)]
     pub destination_file_id: Option<u64>,
     #[serde(default)]
     pub destination_volume_serial: Option<u64>,

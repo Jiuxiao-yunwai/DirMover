@@ -17,6 +17,38 @@ use tauri::{State, ipc::Channel};
 use uuid::Uuid;
 
 #[tauri::command]
+pub async fn measure_move(record_id: Uuid, state: State<'_, AppState>) -> AppResult<u64> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let record = state
+            .storage()
+            .load_moves()?
+            .into_iter()
+            .find(|r| r.id == record_id)
+            .ok_or_else(|| AppError::NotFound("迁移记录不存在。".into()))?;
+        let target = Path::new(&record.destination);
+        if !migration::is_active(&record) || crate::platform::is_reparse_point(target)? {
+            return Err(AppError::Conflict(
+                "目标目录或原位置联接已变化，请重新检查记录。".into(),
+            ));
+        }
+        let stats = crate::services::scanner::measure_for_migration(
+            target,
+            &crate::tasks::CancellationFlag::new(),
+        );
+        if stats.errors > 0 {
+            return Err(AppError::Task(format!(
+                "有 {} 项无法读取，未能取得完整大小。",
+                stats.errors
+            )));
+        }
+        Ok(stats.bytes)
+    })
+    .await
+    .map_err(|e| AppError::Task(e.to_string()))?
+}
+
+#[tauri::command]
 pub fn start_migration(
     source: String,
     destination: String,
@@ -27,8 +59,9 @@ pub fn start_migration(
 }
 
 #[tauri::command]
-pub fn start_migrations(
+pub async fn start_migrations(
     requests: Vec<MigrationRequest>,
+    on_preflight: Channel<(Uuid, usize, String)>,
     on_event: Channel<TaskEvent>,
     state: State<'_, AppState>,
 ) -> AppResult<Vec<TaskDescriptor>> {
@@ -59,6 +92,42 @@ pub fn start_migrations(
         }
     }
 
+    let requests = if requests.len() > 1 {
+        let (task, flag) =
+            state
+                .tasks()
+                .start(TaskKind::Migration, "preflight", "正在预检迁移目录…")?;
+        let id = task.id;
+        let storage = state.storage().clone();
+        let result = tauri::async_runtime::spawn_blocking(move || {
+            migration::check_batch_capacity(&storage, &requests, &flag, |index, path| {
+                on_preflight
+                    .send((id, index, path.to_owned()))
+                    .map_err(|e| AppError::Task(e.to_string()))
+            })?;
+            flag.begin_commit()?;
+            Ok::<_, AppError>(requests)
+        })
+        .await
+        .map_err(|e| AppError::Task(e.to_string()))
+        .and_then(|result| result);
+        match result {
+            Ok(requests) => {
+                state.tasks().complete(id, None, "批量预检完成。")?;
+                requests
+            }
+            Err(AppError::Cancelled) => {
+                state.tasks().cancelled(id)?;
+                return Err(AppError::Cancelled);
+            }
+            Err(error) => {
+                state.tasks().fail(id, error.to_string())?;
+                return Err(error);
+            }
+        }
+    } else {
+        requests
+    };
     requests
         .into_iter()
         .map(|request| {

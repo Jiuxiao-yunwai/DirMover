@@ -71,10 +71,14 @@ export const api = {
   startMigrations(
     requests: MigrationRequest[],
     onEvent: (event: TaskEvent) => void,
+    onPreflight?: (event: [string, number, string]) => void,
   ): Promise<TaskDescriptor[]> {
+    const progress = new Channel<[string, number, string]>();
+    progress.onmessage = event => onPreflight?.(event);
     const { channel, latest } = taskChannel(onEvent);
     return invokeCommand<TaskDescriptor[]>("start_migrations", {
       requests,
+      onPreflight: progress,
       onEvent: channel,
     }).then((tasks) => tasks.map((task) => latest.get(task.id) ?? task));
   },
@@ -90,6 +94,9 @@ export const api = {
     return invokeCommand("recover_move", { recordId });
   },
 
+  measureMove(recordId: string): Promise<number> {
+    return invokeCommand("measure_move", { recordId });
+  },
   listMoves(): Promise<MoveRow[]> {
     return invokeCommand("list_moves");
   },

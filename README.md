@@ -22,7 +22,9 @@ DirMover 是一个轻量、高性能的 Windows 目录空间分析与安全迁�
 3. 双击安装包并按照中文向导完成安装。
 4. 已安装 MSI 版时，可使用新版 MSI 覆盖升级。若旧版使用 EXE 安装包，请先卸载旧版，再安装 MSI。
 
-便携版升级时，退出旧程序后用新版 `portable.exe` 替换即可。便携版同样需要系统已安装 Microsoft Edge WebView2 Runtime。
+从包含应用内更新功能的版本起，可在「设置 → 软件更新」检查 GitHub 正式版。点击「下载并安装」后，应用会核对 GitHub 发布资产的 SHA-256，再启动 MSI 安装。便携版使用此入口会转为系统安装版。
+
+如需继续使用便携版，退出旧程序后用新版 `portable.exe` 替换即可。便携版同样需要系统已安装 Microsoft Edge WebView2 Runtime。
 
 迁移记录保存在 `%USERPROFILE%\.dirmover`，更换安装包格式无需还原已经迁移的目录。
 

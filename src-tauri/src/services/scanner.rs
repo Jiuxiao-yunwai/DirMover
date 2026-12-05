@@ -29,9 +29,10 @@ pub struct FolderStats {
     pub errors: u64,
 }
 
-/// Migration preflight needs logical size and safety checks, not allocated size.
+/// Logical totals and estimated allocation on the destination volume.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MigrationStats {
+    pub estimated_bytes: u64,
     pub bytes: u64,
     pub files: u64,
     pub links: u64,
@@ -243,11 +244,22 @@ fn has_small_tree(
 /// never consumes. Reparse points are still classified without following them;
 /// Robocopy remains responsible for reporting file-content access failures.
 pub fn measure_for_migration(root: &Path, cancellation: &CancellationFlag) -> MigrationStats {
+    measure_for_volume(root, cancellation, 1)
+}
+
+pub fn measure_for_volume(
+    root: &Path,
+    cancellation: &CancellationFlag,
+    unit: u64,
+) -> MigrationStats {
     let stats = measure_with(root, cancellation, |entry| {
         let metadata = entry.metadata()?;
-        Ok(classify_entry(&metadata, || 0))
+        Ok(classify_entry(&metadata, || {
+            metadata.len().div_ceil(unit).saturating_mul(unit)
+        }))
     });
     MigrationStats {
+        estimated_bytes: stats.allocated_bytes,
         bytes: stats.bytes,
         files: stats.files,
         links: stats.links,

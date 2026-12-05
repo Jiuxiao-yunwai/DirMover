@@ -5,8 +5,8 @@ mod windows;
 
 #[cfg(windows)]
 pub use windows::{
-    allocated_size, create_junction, drive_info, fixed_ntfs_drives, is_administrator,
-    is_reparse_point, is_reparse_point_from_attributes, link_target, mark_hidden,
+    allocated_size, allocation_unit, create_junction, drive_info, fixed_ntfs_drives,
+    is_administrator, is_reparse_point, is_reparse_point_from_attributes, link_target, mark_hidden,
     open_in_file_manager, physical_disk_location, relaunch_elevated, remove_junction, replace_file,
     scan_mft_children,
 };
@@ -33,6 +33,10 @@ mod portable {
 
     pub fn fixed_ntfs_drives() -> Vec<DriveInfo> {
         Vec::new()
+    }
+
+    pub fn allocation_unit(_path: &Path) -> AppResult<u64> {
+        Err(AppError::Platform("目标盘容量检测仅支持 Windows。".into()))
     }
 
     pub fn drive_info(_path: &Path) -> AppResult<DriveInfo> {

@@ -16,6 +16,8 @@ pub fn run() {
         .plugin(tauri_plugin_window_state::Builder::default().build())
         .manage(state::AppState::new().expect("failed to initialize application state"))
         .invoke_handler(tauri::generate_handler![
+            commands::update::check_update,
+            commands::update::install_update,
             commands::system::health_check,
             commands::system::get_bootstrap_data,
             commands::system::save_settings,
@@ -34,6 +36,7 @@ pub fn run() {
             commands::migration::start_migrations,
             commands::migration::start_restore,
             commands::migration::recover_move,
+            commands::migration::measure_move,
             commands::migration::list_moves
         ])
         .run(tauri::generate_context!())

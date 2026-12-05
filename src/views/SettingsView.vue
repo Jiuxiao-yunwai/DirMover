@@ -2,7 +2,7 @@
 import { computed, ref } from "vue";
 import BaseButton from "@/components/base/BaseButton.vue";
 import { api } from "@/services/api";
-import { normalizeAppError } from "@/services/tauri";
+import { invokeCommand, normalizeAppError } from "@/services/tauri";
 import type { AppSettings, BootstrapData } from "@/types/domain";
 import { formatBytes } from "@/utils/format";
 
@@ -15,6 +15,33 @@ const emit = defineEmits<{
 }>();
 
 const busy = ref(false);
+const updateVersion = ref<string | null>(null);
+const updateMessage = ref("");
+const updating = ref(false);
+
+async function updateApp(install: boolean): Promise<void> {
+  if (updating.value) return;
+  updating.value = true;
+  try {
+    if (install && updateVersion.value) {
+      updateMessage.value = "正在下载安装包，校验完成后将退出并启动安装…";
+      await invokeCommand("install_update", { version: updateVersion.value });
+    } else {
+      updateVersion.value = null;
+      updateMessage.value = "正在检查 GitHub 正式版…";
+      updateVersion.value = await invokeCommand<string | null>("check_update");
+      updateMessage.value = updateVersion.value
+        ? `发现新版本 v${updateVersion.value}。`
+        : "当前没有更高的正式版本。";
+    }
+  } catch (error: unknown) {
+    updateVersion.value = null;
+    updateMessage.value = normalizeAppError(error).message;
+  } finally {
+    updating.value = false;
+  }
+}
+
 const hasOnlySystemDrive = computed(
   () => props.bootstrap.drives.filter((drive) => drive.fixed).length <= 1,
 );
@@ -87,6 +114,23 @@ const openManagedRoot = async (): Promise<void> => {
       <h1>设置</h1>
     </header>
 
+    <section class="settings-section update-section">
+      <header>
+        <div>
+          <h2>软件更新</h2>
+          <span>当前版本 v{{ bootstrap.version }}</span>
+        </div>
+        <div class="actions">
+          <BaseButton :disabled="updating" @click="updateApp(false)">检查更新</BaseButton>
+          <BaseButton v-if="updateVersion" variant="primary" :disabled="updating" @click="updateApp(true)">
+            下载并安装
+          </BaseButton>
+        </div>
+      </header>
+      <p v-if="updateMessage" role="status">{{ updateMessage }}</p>
+      <p v-if="updateVersion">下载完成后将退出并启动 MSI 安装。使用便携版时，新版本会安装到系统，原 EXE 仍保留。</p>
+    </section>
+
     <div v-if="hasOnlySystemDrive" class="warning-strip">
       当前只检测到一个固定 NTFS 分区，默认托管将回退到 C 盘；迁移同分区目录时仍需另选其他分区。
     </div>
@@ -109,7 +153,10 @@ const openManagedRoot = async (): Promise<void> => {
           <span>{{ drive.fileSystem }} · 可用 {{ formatBytes(drive.freeBytes) }}</span>
         </div>
       </div>
+    </section>
 
+    <section class="settings-section">
+      <header><h2>分类托管位置</h2></header>
       <div class="category-list">
         <div
           v-for="location in bootstrap.managedLocations"
@@ -173,6 +220,25 @@ h1 {
   color: var(--warning);
   background: var(--warning-subtle);
   font-size: var(--font-size-small);
+}
+
+.settings-section + .settings-section,
+.update-section {
+  margin-bottom: var(--space-3);
+}
+
+.settings-section:has(+ .settings-section) {
+  margin-bottom: var(--space-3);
+}
+
+.update-section span,
+.update-section p {
+  color: var(--text-secondary);
+  font-size: var(--font-size-small);
+}
+
+.update-section p {
+  padding: var(--space-2) var(--space-4);
 }
 
 .settings-section {

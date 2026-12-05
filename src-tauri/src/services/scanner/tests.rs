@@ -53,12 +53,17 @@ fn migration_preflight_counts_nested_files_and_skips_junction_targets() {
 
     let cancellation = CancellationFlag::new();
     let fast = measure_for_migration(&source, &cancellation);
+    assert_eq!(
+        super::measure_for_volume(&source, &cancellation, 4096).estimated_bytes,
+        8192
+    );
     let full = measure(&source, &cancellation);
     junction::delete(&link).unwrap();
     assert_eq!(
         fast,
         MigrationStats {
             bytes: 10,
+            estimated_bytes: 10,
             files: 3,
             links: 1,
             errors: 0
@@ -315,6 +320,7 @@ fn benchmark_migration_preflight() {
                     stats,
                     MigrationStats {
                         bytes: 1_280_000,
+                        estimated_bytes: 1_280_000,
                         files: 10_000,
                         links: 0,
                         errors: 0,

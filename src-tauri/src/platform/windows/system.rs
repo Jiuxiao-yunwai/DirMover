@@ -63,6 +63,27 @@ pub fn fixed_ntfs_drives() -> Vec<DriveInfo> {
         .collect()
 }
 
+pub fn allocation_unit(path: &Path) -> AppResult<u64> {
+    let root = HSTRING::from(volume_root(path)?);
+    let (mut sectors, mut bytes) = (0, 0);
+    // SAFETY: both output pointers remain valid throughout the call.
+    unsafe {
+        windows::Win32::Storage::FileSystem::GetDiskFreeSpaceW(
+            &root,
+            Some(&mut sectors),
+            Some(&mut bytes),
+            None,
+            None,
+        )
+    }
+    .map_err(windows_error)?;
+    let unit = u64::from(sectors) * u64::from(bytes);
+    if unit == 0 {
+        return Err(AppError::Platform("无法读取目标盘分配单元。".into()));
+    }
+    Ok(unit)
+}
+
 pub fn drive_info(path: &Path) -> AppResult<DriveInfo> {
     let root = volume_root(path)?;
     let wide_root = HSTRING::from(root.as_str());

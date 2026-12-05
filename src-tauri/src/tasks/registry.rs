@@ -238,6 +238,15 @@ impl TaskRegistry {
         Ok(entry.snapshot())
     }
 
+    pub fn has_active_tasks(&self) -> AppResult<bool> {
+        Ok(self.lock()?.entries.values().any(|entry| {
+            matches!(
+                entry.descriptor.state,
+                TaskState::Queued | TaskState::Running
+            )
+        }))
+    }
+
     pub fn get(&self, id: Uuid) -> AppResult<TaskDescriptor> {
         self.lock()?
             .entries

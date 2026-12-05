@@ -97,6 +97,54 @@ pub fn move_directory(
     result
 }
 
+fn check_capacity(root: &str, available: u64, bytes: u64) -> AppResult<()> {
+    let needed = bytes.saturating_add(RESERVED_FREE_SPACE);
+    if available < needed {
+        return Err(AppError::Conflict(format!(
+            "{root} 空间不足。预计占用 {}，另需预留 64 MiB，当前可用 {}，还差 {}。",
+            format_bytes(bytes),
+            format_bytes(available),
+            format_bytes(needed - available)
+        )));
+    }
+    Ok(())
+}
+
+/// Reject a batch before enqueueing its first item if its combined data will not fit.
+pub fn check_batch_capacity(
+    storage: &Storage,
+    requests: &[crate::models::MigrationRequest],
+    cancellation: &CancellationFlag,
+    report: impl Fn(usize, &str) -> AppResult<()>,
+) -> AppResult<()> {
+    let mut totals = std::collections::BTreeMap::<String, u64>::new();
+    for (index, request) in requests.iter().enumerate() {
+        cancellation.check()?;
+        report(index + 1, &request.source)?;
+        cancellation.check()?;
+        let source = absolute_lexical(Path::new(&request.source))?;
+        let destination = absolute_lexical(Path::new(&request.destination))?;
+        validate_move(storage, &source, &destination)?;
+        let stats = scanner::measure_for_volume(
+            &source,
+            cancellation,
+            platform::allocation_unit(&destination)?,
+        );
+        cancellation.check()?;
+        if stats.errors > 0 || stats.links > 0 {
+            return Err(AppError::Conflict(format!(
+                "{} 含不可读项目或链接，无法安全迁移。",
+                source.display()
+            )));
+        }
+        let drive = platform::drive_info(&destination)?;
+        let total = totals.entry(drive.root.to_uppercase()).or_default();
+        *total = total.saturating_add(stats.estimated_bytes);
+        check_capacity(&drive.root, drive.free_bytes, *total)?;
+    }
+    Ok(())
+}
+
 fn move_directory_inner(
     storage: &Storage,
     source: &Path,
@@ -114,7 +162,11 @@ fn move_directory_inner(
     validate_move(storage, &source, &destination)?;
 
     progress_update(progress, "measure", "正在检查源目录…");
-    let source_stats = scanner::measure_for_migration(&source, cancellation);
+    let source_stats = scanner::measure_for_volume(
+        &source,
+        cancellation,
+        platform::allocation_unit(&destination)?,
+    );
     cancellation.check()?;
     if source_stats.errors > 0 {
         return Err(AppError::PermissionDenied(format!(
@@ -128,11 +180,11 @@ fn move_directory_inner(
         ));
     }
     let target_drive = platform::drive_info(&destination)?;
-    if target_drive.free_bytes < source_stats.bytes.saturating_add(RESERVED_FREE_SPACE) {
-        return Err(AppError::Conflict(
-            "目标磁盘空间不足，需要额外预留 64 MB。".to_string(),
-        ));
-    }
+    check_capacity(
+        &target_drive.root,
+        target_drive.free_bytes,
+        source_stats.estimated_bytes,
+    )?;
     let preflight_scan_ms = phase_start.elapsed().as_millis();
 
     let mut record = MoveRecord {
@@ -141,6 +193,7 @@ fn move_directory_inner(
         destination: destination.to_string_lossy().into_owned(),
         backup_path: None,
         created_at_utc: Utc::now(),
+        source_identity: Some(read_directory_identity(&source)?),
         destination_file_id: None,
         destination_volume_serial: None,
         final_sync_attempts: None,
@@ -244,22 +297,17 @@ fn move_directory_inner(
                 "目录联接二次校验失败，操作已停止。".to_string(),
             ));
         }
-        record.stage = ACTIVE.to_string();
+        record.stage = CLEANUP_PENDING.to_string();
         storage.update_move(&record)?;
         let junction_ms = phase_start.elapsed().as_millis();
 
         // Phase 6: Cleanup
         let phase_start = Instant::now();
         progress_update(progress, "cleanup", "正在清理旧数据备份…");
-        match fs::remove_dir_all(&backup) {
-            Ok(()) => {
-                record.backup_path = None;
-                storage.update_move(&record)?;
-            }
-            Err(_) => {
-                record.stage = CLEANUP_PENDING.to_string();
-                storage.update_move(&record)?;
-            }
+        if fs::remove_dir_all(&backup).is_ok() {
+            record.backup_path = None;
+            record.stage = ACTIVE.to_string();
+            storage.update_move(&record)?;
         }
         let cleanup_ms = phase_start.elapsed().as_millis();
         let total_ms = total_start.elapsed().as_millis();
@@ -367,7 +415,11 @@ fn restore_directory_inner(
 
     let result = (|| -> AppResult<MigrationOutcome> {
         progress_update(progress, "measure", "正在检查新位置的数据…");
-        let target_stats = scanner::measure_for_migration(&destination, cancellation);
+        let target_stats = scanner::measure_for_volume(
+            &destination,
+            cancellation,
+            platform::allocation_unit(&staging)?,
+        );
         cancellation.check()?;
         if target_stats.errors > 0 {
             return Err(AppError::PermissionDenied(
@@ -380,11 +432,11 @@ fn restore_directory_inner(
             ));
         }
         let source_drive = platform::drive_info(&source)?;
-        if source_drive.free_bytes < target_stats.bytes.saturating_add(RESERVED_FREE_SPACE) {
-            return Err(AppError::Conflict(
-                "原磁盘空间不足，需要额外预留 64 MB。".to_string(),
-            ));
-        }
+        check_capacity(
+            &source_drive.root,
+            source_drive.free_bytes,
+            target_stats.estimated_bytes,
+        )?;
 
         progress_update(progress, "copy", "正在复制回原磁盘…");
         let copy_result = robocopy::run_initial_copy(&destination, &staging, cancellation, trace)?;
@@ -522,8 +574,8 @@ fn recover_interrupted_inner(storage: &Storage, record_id: Uuid) -> AppResult<St
     let derived_backup = backup_path(&source, record.id);
     let staging = restore_staging_path(&source, record.id);
 
-    let source_exists = source.exists();
-    let source_is_junction = source_exists && platform::is_reparse_point(&source).unwrap_or(false);
+    let source_exists = entry_exists(&source)?;
+    let source_is_junction = source_exists && platform::is_reparse_point(&source)?;
     let junction_target = if source_is_junction {
         platform::link_target(&source).ok().flatten()
     } else {
@@ -534,7 +586,7 @@ fn recover_interrupted_inner(storage: &Storage, record_id: Uuid) -> AppResult<St
         .is_some_and(|t| storage_planner::paths_equal(t, &destination));
     let destination_exists = destination.exists();
 
-    let backup_exists = derived_backup.exists();
+    let backup_exists = entry_exists(&derived_backup)?;
     let recorded_backup_exists = record
         .backup_path
         .as_ref()
@@ -548,6 +600,15 @@ fn recover_interrupted_inner(storage: &Storage, record_id: Uuid) -> AppResult<St
     };
     let effective_backup_exists = backup_exists || recorded_backup_exists;
 
+    if effective_backup_exists && source_exists && !junction_points_to_dest {
+        return Err(rollback_conflict(&source, effective_backup, &destination));
+    }
+    if matches!(record.stage.as_str(), ACTIVE | CLEANUP_PENDING) && !junction_points_to_dest {
+        return Err(AppError::Conflict(
+            "已提交的迁移缺少有效联接，已保留目标、备份和记录。".into(),
+        ));
+    }
+
     // Before cutover, the source is still authoritative. Remove only a destination
     // that can be proven to belong to this record, then remove the stale record so
     // the user can retry the migration normally.
@@ -556,6 +617,7 @@ fn recover_interrupted_inner(storage: &Storage, record_id: Uuid) -> AppResult<St
         && !source_is_junction
         && !effective_backup_exists
     {
+        verify_original_directory(&source, &record)?;
         if destination_exists {
             verify_recorded_destination_identity(&destination, &record, false)?;
             fs::remove_dir_all(&destination)?;
@@ -587,6 +649,9 @@ fn recover_interrupted_inner(storage: &Storage, record_id: Uuid) -> AppResult<St
         verify_recorded_destination_identity(&destination, &record, true)?;
         ensure_destination_marker(&destination, &record)?;
         if effective_backup_exists {
+            verify_original_directory(effective_backup, &record)?;
+            record.stage = CLEANUP_PENDING.into();
+            storage.update_move(&record)?;
             match fs::remove_dir_all(effective_backup) {
                 Ok(()) => {
                     record.backup_path = None;
@@ -613,48 +678,18 @@ fn recover_interrupted_inner(storage: &Storage, record_id: Uuid) -> AppResult<St
         ));
     }
 
-    // CutoverPlanned: rename may or may not have happened
-    if record.stage == CUTOVER_PLANNED && !source_exists && effective_backup_exists {
-        fs::rename(effective_backup, &source)?;
-        record.backup_path = None;
-        record.stage = RESTORE_CLEANUP_PENDING.to_string();
-        storage.update_move(&record)?;
-        return finish_recovered_rollback(storage, &record, &destination);
-    }
-
-    // SourceRenamed or JunctionPlanned: backup exists, source missing
-    if (record.stage == SOURCE_RENAMED || record.stage == JUNCTION_PLANNED)
-        && !source_exists
+    if matches!(
+        record.stage.as_str(),
+        CUTOVER_PLANNED | SOURCE_RENAMED | JUNCTION_PLANNED | ROLLBACK_FAILED
+    ) && !source_exists
         && effective_backup_exists
     {
+        verify_original_directory(effective_backup, &record)?;
         fs::rename(effective_backup, &source)?;
         record.backup_path = None;
         record.stage = RESTORE_CLEANUP_PENDING.to_string();
         storage.update_move(&record)?;
         return finish_recovered_rollback(storage, &record, &destination);
-    }
-
-    // Active/CleanupPending with valid junction but lingering backup
-    if (record.stage == ACTIVE || record.stage == CLEANUP_PENDING)
-        && source_is_junction
-        && junction_points_to_dest
-    {
-        if effective_backup_exists {
-            match fs::remove_dir_all(effective_backup) {
-                Ok(()) => {
-                    record.backup_path = None;
-                    record.stage = ACTIVE.to_string();
-                }
-                Err(_) => {
-                    record.stage = CLEANUP_PENDING.to_string();
-                }
-            }
-        } else {
-            record.backup_path = None;
-            record.stage = ACTIVE.to_string();
-        }
-        storage.update_move(&record)?;
-        return Ok("迁移记录已恢复为正常状态。".to_string());
     }
 
     // A previous recovery or restore already put a normal directory back at the
@@ -665,6 +700,9 @@ fn recover_interrupted_inner(storage: &Storage, record_id: Uuid) -> AppResult<St
 
     // Source is a normal directory (was never made into a junction)
     if source.is_dir() && !source_is_junction {
+        if record.stage != RESTORING && record.stage != RESTORED {
+            verify_original_directory(&source, &record)?;
+        }
         record.stage = RESTORED.to_string();
         record.backup_path = None;
         storage.update_move(&record)?;
@@ -847,6 +885,35 @@ fn validate_move(storage: &Storage, source: &Path, destination: &Path) -> AppRes
     Ok(())
 }
 
+fn entry_exists(path: &Path) -> AppResult<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn rollback_conflict(source: &Path, backup: &Path, destination: &Path) -> AppError {
+    AppError::Conflict(format!(
+        "原路径已被占用，已保留迁移记录和副本。原路径：{}，备份：{}，目标：{}",
+        source.display(),
+        backup.display(),
+        destination.display()
+    ))
+}
+
+fn verify_original_directory(path: &Path, record: &MoveRecord) -> AppResult<()> {
+    if let Some(expected) = record.source_identity
+        && read_directory_identity(path)? != expected
+    {
+        return Err(AppError::Conflict(format!(
+            "原目录身份不匹配，已保留副本：{}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
 fn rollback_failed_move(
     storage: &Storage,
     record: &mut MoveRecord,
@@ -854,28 +921,36 @@ fn rollback_failed_move(
     destination: &Path,
     backup: &Path,
 ) -> AppResult<()> {
-    if backup.exists() {
-        if source.exists() && platform::is_reparse_point(source).unwrap_or(false) {
+    if matches!(record.stage.as_str(), CLEANUP_PENDING | ACTIVE) {
+        return Ok(());
+    }
+    if entry_exists(backup)? {
+        verify_original_directory(backup, record)?;
+        if entry_exists(source)? && platform::is_reparse_point(source)? {
             let junction_target = platform::link_target(source).ok().flatten();
             if junction_target.is_some_and(|t| storage_planner::paths_equal(&t, destination)) {
                 let _ = platform::remove_junction(source);
             }
         }
-        if !source.exists() {
-            if let Err(error) = fs::rename(backup, source) {
-                record.stage = ROLLBACK_FAILED.to_string();
-                storage.update_move(record)?;
-                return Err(AppError::Task(format!(
-                    "迁移失败且自动回滚未完成；备份仍保留在 {}。原因：{error}",
-                    backup.to_string_lossy()
-                )));
-            }
+        if entry_exists(source)? {
+            record.stage = ROLLBACK_FAILED.to_string();
+            storage.update_move(record)?;
+            return Err(rollback_conflict(source, backup, destination));
+        }
+        if let Err(error) = fs::rename(backup, source) {
+            record.stage = ROLLBACK_FAILED.to_string();
+            storage.update_move(record)?;
+            return Err(AppError::Task(format!(
+                "迁移失败且自动回滚未完成；备份仍保留在 {}。原因：{error}",
+                backup.to_string_lossy()
+            )));
         }
     }
-    if destination.exists()
-        && source.exists()
-        && !platform::is_reparse_point(source).unwrap_or(false)
-    {
+    if !entry_exists(source)? || platform::is_reparse_point(source)? {
+        return Err(rollback_conflict(source, backup, destination));
+    }
+    verify_original_directory(source, record)?;
+    if destination.try_exists()? {
         if verify_recorded_destination_identity(destination, record, false).is_ok()
             && fs::remove_dir_all(destination).is_ok()
         {
@@ -1196,6 +1271,13 @@ mod tests {
     use uuid::Uuid;
 
     #[test]
+    fn capacity_includes_reserve_and_rejects_combined_overflow() {
+        let available = super::RESERVED_FREE_SPACE + 100;
+        assert!(super::check_capacity("D:", available, 100).is_ok());
+        assert!(super::check_capacity("D:", available, 60 + 41).is_err());
+    }
+
+    #[test]
     fn staging_paths_are_siblings_and_unique() {
         let id = Uuid::nil();
         assert!(
@@ -1263,8 +1345,7 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    #[test]
-    fn pre_cutover_recovery_removes_owned_copy_and_stale_record() {
+    fn recovery_fixture() -> (std::path::PathBuf, Storage, MoveRecord) {
         let root = std::env::temp_dir().join(format!("dirmover-recovery-{}", Uuid::new_v4()));
         let source = root.join("source");
         let destination = root.join("destination");
@@ -1282,20 +1363,107 @@ mod tests {
         let move_id = Uuid::new_v4();
         write_marker_file(&destination, move_id, &source, &destination).unwrap();
         let (file_id, volume_serial) = read_directory_identity(&destination).unwrap();
-        storage
-            .add_move(MoveRecord {
-                id: move_id,
-                source: source.to_string_lossy().into_owned(),
-                destination: destination.to_string_lossy().into_owned(),
-                backup_path: None,
-                created_at_utc: Utc::now(),
-                destination_file_id: Some(file_id),
-                destination_volume_serial: Some(volume_serial),
-                final_sync_attempts: None,
-                stage: CUTOVER_PLANNED.to_string(),
-            })
-            .unwrap();
+        let record = MoveRecord {
+            id: move_id,
+            source: source.to_string_lossy().into_owned(),
+            destination: destination.to_string_lossy().into_owned(),
+            backup_path: None,
+            created_at_utc: Utc::now(),
+            source_identity: Some(read_directory_identity(&source).unwrap()),
+            destination_file_id: Some(file_id),
+            destination_volume_serial: Some(volume_serial),
+            final_sync_attempts: None,
+            stage: CUTOVER_PLANNED.to_string(),
+        };
+        storage.add_move(record.clone()).unwrap();
+        (root, storage, record)
+    }
 
+    #[test]
+    fn cancelling_at_preflight_progress_leaves_batch_untouched() {
+        let (root, storage, record) = recovery_fixture();
+        let requests = vec![
+            crate::models::MigrationRequest {
+                source: record.source.clone(),
+                destination: record.destination.clone()
+            };
+            2
+        ];
+        let flag = super::CancellationFlag::new();
+        let result = super::check_batch_capacity(&storage, &requests, &flag, |index, _| {
+            assert_eq!(index, 1);
+            flag.cancel();
+            Ok(())
+        });
+        assert!(matches!(result, Err(super::AppError::Cancelled)));
+        assert_eq!(storage.load_moves().unwrap(), vec![record]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn committed_cleanup_error_preserves_complete_destination() {
+        let (root, storage, mut record) = recovery_fixture();
+        let source = root.join("source");
+        let destination = root.join("destination");
+        let backup = backup_path(&source, record.id);
+        std::fs::rename(&source, &backup).unwrap();
+        crate::platform::create_junction(&source, &destination).unwrap();
+        std::fs::write(destination.join("only-copy"), b"complete").unwrap();
+        record.stage = super::CLEANUP_PENDING.into();
+        record.backup_path = Some(backup.display().to_string());
+        storage.update_move(&record).unwrap();
+        // Simulate final metadata write failure after some backup files were deleted.
+        super::rollback_failed_move(&storage, &mut record, &source, &destination, &backup).unwrap();
+        assert!(super::points_to(&source, &destination));
+        assert!(backup.exists());
+        recover_interrupted(&storage, record.id).unwrap();
+        assert_eq!(
+            std::fs::read(source.join("only-copy")).unwrap(),
+            b"complete"
+        );
+        assert!(!backup.exists());
+        assert_eq!(storage.load_moves().unwrap()[0].stage, super::ACTIVE);
+        crate::platform::remove_junction(&source).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn recreated_source_preserves_backups_until_conflict_is_resolved() {
+        let (root, storage, mut record) = recovery_fixture();
+        let source = root.join("source");
+        let destination = root.join("destination");
+        let backup = backup_path(&source, record.id);
+        std::fs::rename(&source, &backup).unwrap();
+        std::fs::create_dir(&source).unwrap();
+        record.stage = super::SOURCE_RENAMED.into();
+        record.backup_path = Some(backup.display().to_string());
+        storage.update_move(&record).unwrap();
+        assert!(
+            super::rollback_failed_move(&storage, &mut record, &source, &destination, &backup)
+                .is_err()
+        );
+        assert!(recover_interrupted(&storage, record.id).is_err());
+        assert!(source.exists() && backup.exists() && destination.exists());
+        assert_eq!(
+            storage.load_moves().unwrap()[0].stage,
+            super::ROLLBACK_FAILED
+        );
+        std::fs::rename(&source, root.join("external")).unwrap();
+        recover_interrupted(&storage, record.id).unwrap();
+        assert_eq!(
+            Some(read_directory_identity(&source).unwrap()),
+            record.source_identity
+        );
+        assert!(storage.load_moves().unwrap().is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn pre_cutover_recovery_removes_owned_copy_and_stale_record() {
+        let (root, storage, record) = recovery_fixture();
+        let source = root.join("source");
+        let destination = root.join("destination");
+        let move_id = record.id;
         let message = recover_interrupted(&storage, move_id).unwrap();
         assert!(message.contains("可以重新开始迁移"));
         assert!(source.exists());

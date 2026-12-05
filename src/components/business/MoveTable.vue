@@ -1,16 +1,22 @@
 <script setup lang="ts">
 import { ref } from "vue";
 import BaseContextMenu from "@/components/base/BaseContextMenu.vue";
+import BaseButton from "@/components/base/BaseButton.vue";
 import EmptyState from "@/components/base/EmptyState.vue";
 import type { MoveRow } from "@/types/domain";
-import { formatDate } from "@/utils/format";
+import { formatBytes, formatDate } from "@/utils/format";
 
 defineProps<{
   rows: MoveRow[];
+  sizes: Record<string, number>;
+  measuring: string | null;
+  busy: boolean;
   selectedId: string | null;
 }>();
 
 const emit = defineEmits<{
+  measure: [row: MoveRow];
+  restore: [row: MoveRow];
   select: [row: MoveRow];
   open: [row: MoveRow];
   copy: [row: MoveRow];
@@ -44,6 +50,8 @@ const invokeMenu = (action: "open" | "copy"): void => {
             <th>原位置</th>
             <th>新位置</th>
             <th class="time-column">迁移时间</th>
+            <th class="size-column" title="按当前目标目录的文件逻辑大小统计，跳过链接">逻辑大小</th>
+            <th class="actions-column">操作</th>
           </tr>
         </thead>
         <tbody>
@@ -56,7 +64,7 @@ const invokeMenu = (action: "open" | "copy"): void => {
             @click="$emit('select', row)"
             @dblclick="$emit('open', row)"
             @contextmenu="showMenu($event, row)"
-            @keydown.enter="$emit('open', row)"
+            @keydown.enter.self="$emit('open', row)"
           >
             <td>
               <span
@@ -72,6 +80,11 @@ const invokeMenu = (action: "open" | "copy"): void => {
             <td :title="row.source">{{ row.source }}</td>
             <td :title="row.destination">{{ row.destination }}</td>
             <td>{{ formatDate(row.createdAtUtc) }}</td>
+            <td>{{ measuring === row.id ? "检测中…" : sizes[row.id] === undefined ? "—" : formatBytes(sizes[row.id]!) }}</td>
+            <td @click.stop @dblclick.stop>
+              <BaseButton size="small" :disabled="busy || !row.status.startsWith('有效')" @click="$emit('measure', row)">检测大小</BaseButton>
+              <BaseButton size="small" :disabled="busy || !row.status.startsWith('有效')" @click="$emit('restore', row)">移回原位置</BaseButton>
+            </td>
           </tr>
         </tbody>
       </table>
@@ -148,12 +161,16 @@ tr.selected {
 }
 
 .status-column {
-  width: 170px;
+  width: 112px;
 }
 
 .time-column {
-  width: 160px;
+  width: 138px;
 }
+
+.size-column { width: 90px; }
+.actions-column { width: 178px; }
+td .base-button + .base-button { margin-left: var(--space-1); }
 
 .status.good {
   color: var(--success);

@@ -70,6 +70,11 @@ pub fn default_scan_root() -> String {
 pub fn scan_presets() -> Vec<ScanPreset> {
     [
         ("local", "AppData Local", environment_path("LOCALAPPDATA")),
+        (
+            "programData",
+            "ProgramData",
+            environment_path("PROGRAMDATA"),
+        ),
         ("roaming", "AppData Roaming", environment_path("APPDATA")),
         (
             "localLow",

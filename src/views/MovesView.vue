@@ -25,11 +25,14 @@ const activeTask = shallowRef<TaskDescriptor | null>(null);
 const confirmRestoreOpen = ref(false);
 const pendingAction = ref<"refresh" | "restore" | "recover" | null>(null);
 const cancelling = ref(false);
+const sizes = ref<Record<string, number>>({});
+const measuring = ref<string | null>(null);
 let rowsRevision = 0;
 
 watch(
   () => props.bootstrap.moves,
   (moves) => {
+    sizes.value = {};
     rowsRevision += 1;
     rows.value = moves;
     if (selected.value) selected.value = moves.find((move) => move.id === selected.value?.id) ?? null;
@@ -39,7 +42,7 @@ watch(
 const taskActive = computed(() =>
   ["queued", "running"].includes(activeTask.value?.state ?? ""),
 );
-const busy = computed(() => pendingAction.value !== null || taskActive.value);
+const busy = computed(() => pendingAction.value !== null || measuring.value !== null || taskActive.value);
 watch(busy, (value) => emit("busy", value), { flush: "sync" });
 
 const refresh = async (): Promise<void> => {
@@ -50,6 +53,7 @@ const refresh = async (): Promise<void> => {
   try {
     const moves = await api.listMoves();
     if (revision !== rowsRevision) return;
+    sizes.value = {};
     rows.value = moves;
     if (selected.value) selected.value = moves.find((move) => move.id === selected.value?.id) ?? null;
     emit("status", `已检查 ${rows.value.length} 条迁移记录`);
@@ -57,6 +61,35 @@ const refresh = async (): Promise<void> => {
     notifyError(error);
   } finally {
     pendingAction.value = null;
+  }
+};
+
+const measurable = computed(() => rows.value.filter(row => row.status.startsWith("有效")));
+const measureRows = async (items: MoveRow[]): Promise<void> => {
+  if (busy.value) return;
+  const revision = rowsRevision;
+  let failures = 0;
+  let lastError = "";
+  try {
+    for (const [index, row] of items.entries()) {
+      if (revision !== rowsRevision) return;
+      measuring.value = row.id;
+      emit("status", `正在检测大小（${index + 1}/${items.length}）…`);
+      delete sizes.value[row.id];
+      try {
+        const bytes = await api.measureMove(row.id);
+        if (revision === rowsRevision) sizes.value[row.id] = bytes;
+      } catch (error: unknown) {
+        failures++;
+        lastError = `${row.destination}：${normalizeAppError(error).message}`;
+      }
+    }
+    if (revision !== rowsRevision) return;
+    emit("status", `大小检测完成，成功 ${items.length - failures} 项，失败 ${failures} 项。`);
+    if (failures) emit("notify", `${failures} 项检测失败。
+${lastError}`, "warning");
+  } finally {
+    measuring.value = null;
   }
 };
 
@@ -180,6 +213,7 @@ const notifyError = (error: unknown): void => {
     </header>
 
     <div class="toolbar">
+      <BaseButton :disabled="busy || !measurable.length" @click="measureRows(measurable)">一键检测大小</BaseButton>
       <BaseButton :disabled="busy" :loading="pendingAction === 'refresh'" @click="refresh">重新检查</BaseButton>
       <BaseButton
         variant="primary"
@@ -207,7 +241,12 @@ const notifyError = (error: unknown): void => {
     <section class="content-panel">
       <MoveTable
         :rows="rows"
+        :sizes="sizes"
+        :measuring="measuring"
+        :busy="busy"
         :selected-id="selected?.id ?? null"
+        @measure="measureRows([$event])"
+        @restore="selected = $event; requestRestore()"
         @select="selected = $event"
         @open="openMove"
         @copy="copyMove"
@@ -286,6 +325,7 @@ h1 {
 }
 
 .content-panel {
+  grid-row: 4;
   min-height: 0;
   overflow: hidden;
   border: 1px solid var(--border-subtle);

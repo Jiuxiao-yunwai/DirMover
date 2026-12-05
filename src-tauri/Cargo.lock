@@ -545,13 +545,15 @@ dependencies = [
 
 [[package]]
 name = "dirmover"
-version = "2.2.2"
+version = "2.3.0"
 dependencies = [
  "chrono",
  "junction",
  "rustc-hash",
+ "semver",
  "serde",
  "serde_json",
+ "sha2",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",

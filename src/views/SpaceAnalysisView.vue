@@ -58,6 +58,14 @@ const startingScan = ref(false);
 const cancellingTasks = shallowReactive(new Set<string>());
 const planningMigration = ref(false);
 const submittingMigration = ref(false);
+const preflight = ref<{ id: string; index: number; path: string } | null>(null);
+const cancellingPreflight = ref(false);
+const stopPreflight = async (): Promise<void> => {
+  if (!preflight.value || cancellingPreflight.value) return;
+  cancellingPreflight.value = true;
+  try { await api.cancelTask(preflight.value.id); }
+  catch (error: unknown) { notifyError(error); cancellingPreflight.value = false; }
+};
 const elevationOpen = ref(false);
 const migrationOpen = ref(false);
 const migrationMode = ref<"managed" | "custom">("managed");
@@ -91,6 +99,11 @@ watch(() => props.dataRevision, () => {
   void loadPreview(true);
 });
 
+const sortedPresets = computed(() =>
+  [...props.bootstrap.scanPresets].sort((a, b) =>
+    a.label.localeCompare(b.label, "en", { sensitivity: "base" }),
+  ),
+);
 const currentPreset = computed(() => {
   const match = props.bootstrap.scanPresets.find(
     (preset) => preset.path.toLowerCase() === root.value.toLowerCase(),
@@ -374,12 +387,13 @@ const confirmMigration = (plans: MigrationPlan[]): void => {
 
 const executeMigration = async (): Promise<void> => {
   const plans = pendingPlans.value;
-  if (!plans.length || plans.some((plan) => !plan.destination)) return;
+  if (submittingMigration.value || !plans.length || plans.some((plan) => !plan.destination)) return;
   submittingMigration.value = true;
   try {
     const tasks = await api.startMigrations(
       plans.map((plan) => ({ source: plan.source, destination: plan.destination! })),
       onMigrationEvent,
+      ([id, index, path]) => { if (submittingMigration.value) preflight.value = { id, index, path }; },
     );
     migrationEntries.value = [
       ...migrationEntries.value,
@@ -407,6 +421,8 @@ const executeMigration = async (): Promise<void> => {
     notifyError(error);
   } finally {
     submittingMigration.value = false;
+    preflight.value = null;
+    cancellingPreflight.value = false;
   }
 };
 
@@ -505,7 +521,7 @@ const notifyError = (error: unknown): void => {
     <div class="toolbar">
       <select :value="currentPreset" :disabled="isScanBusy" @change="changePreset">
         <option
-          v-for="preset in bootstrap.scanPresets"
+          v-for="preset in sortedPresets"
           :key="preset.key"
           :value="preset.key"
         >
@@ -678,10 +694,11 @@ const notifyError = (error: unknown): void => {
     :open="confirmMigrationOpen"
     title="确认迁移"
     description="复制和校验完成后，原位置会变成目录联接"
-    @close="confirmMigrationOpen = false"
+    @close="!submittingMigration && (confirmMigrationOpen = false)"
   >
     <div class="confirmation">
       <p>迁移前请关闭正在使用这些目录的程序和服务。任务将按下列顺序进入后台队列。</p>
+      <p v-if="preflight" role="status">正在检查 {{ preflight.index }}/{{ pendingPlans.length }}：{{ preflight.path }}</p>
       <div class="confirmation-list">
         <dl v-for="plan in pendingPlans" :key="plan.source">
           <dt>原位置</dt>
@@ -692,7 +709,8 @@ const notifyError = (error: unknown): void => {
       </div>
     </div>
     <template #footer>
-      <BaseButton :disabled="submittingMigration" @click="confirmMigrationOpen = false">取消</BaseButton>
+      <BaseButton v-if="preflight" :disabled="cancellingPreflight" @click="stopPreflight">{{ cancellingPreflight ? "正在取消…" : "取消预检" }}</BaseButton>
+      <BaseButton v-else :disabled="submittingMigration" @click="confirmMigrationOpen = false">取消</BaseButton>
       <BaseButton variant="primary" :loading="submittingMigration" @click="executeMigration">
         加入后台队列（{{ pendingPlans.length }}）
       </BaseButton>

@@ -8,6 +8,7 @@ import { formatBytes, formatInteger } from "@/utils/format";
 
 const props = defineProps<{
   rows: FolderRow[];
+  searching?: boolean;
   selectedPaths: string[];
   sortField: SortField;
   sortDirection: SortDirection;
@@ -26,7 +27,18 @@ const menu = ref({ open: false, x: 0, y: 0, row: null as FolderRow | null });
 const table = ref<HTMLTableElement | null>(null);
 const columnRatios = ref<number[] | null>(null);
 const resizingColumn = ref<number | null>(null);
-const minimumColumnWidths = [36, 160, 104, 88, 112];
+const minimumColumnWidths = [36, 140, 100, 100, 100, 76, 98];
+const usageColumns = [
+  { field: "bytes", label: "逻辑占用", hint: "文件压缩前的大小，包含已迁移目录在目标位置的文件" },
+  { field: "allocatedBytes", label: "实际占用", hint: "当前扫描位置的磁盘占用，排除迁移目标位置的数据" },
+  { field: "changeBytes", label: "较上次", hint: "实际占用与上次扫描的差值，首次扫描或数据不完整时显示 —" },
+] as const;
+
+const changeLabel = (change: number | null | undefined): string => {
+  if (change == null) return "—";
+  if (change === 0) return "0 B";
+  return (change > 0 ? "+" : "−") + formatBytes(Math.abs(change));
+};
 let stopPointerResize: (() => void) | null = null;
 const selectedSet = computed(() => new Set(props.selectedPaths));
 const allSelected = computed(
@@ -35,6 +47,20 @@ const allSelected = computed(
 const someSelected = computed(
   () => !allSelected.value && props.rows.some((row) => selectedSet.value.has(row.fullPath)),
 );
+
+const linkTones: Record<string, string> = {
+  "已迁移": "moved",
+  "普通链接": "link",
+  "备份待清理": "cleanup",
+  "目标丢失": "missing",
+  "链接异常": "broken",
+};
+
+const statusTone = (row: FolderRow): string => {
+  if (row.errorCount > 0) return "unreadable";
+  if (row.isLink) return linkTones[row.note] ?? "link";
+  return row.measured ? "scanned" : "pending";
+};
 
 const allocatedPercentage = (row: FolderRow): number => {
   if (!row.measured || props.totalAllocatedBytes <= 0) return 0;
@@ -140,8 +166,10 @@ const invokeMenu = (action: "open" | "copy"): void => {
           <col class="selection-column-width" :style="columnStyle(0)" />
           <col class="folder-column-width" :style="columnStyle(1)" />
           <col class="usage-column-width" :style="columnStyle(2)" />
-          <col class="count-column-width" :style="columnStyle(3)" />
-          <col class="status-column-width" :style="columnStyle(4)" />
+          <col class="usage-column-width" :style="columnStyle(3)" />
+          <col class="usage-column-width" :style="columnStyle(4)" />
+          <col class="count-column-width" :style="columnStyle(5)" />
+          <col class="status-column-width" :style="columnStyle(6)" />
         </colgroup>
         <thead>
           <tr>
@@ -197,18 +225,14 @@ const invokeMenu = (action: "open" | "copy"): void => {
               />
             </th>
             <th
-              :aria-sort="
-                sortField === 'allocatedBytes'
-                  ? sortDirection === 'ascending'
-                    ? 'ascending'
-                    : 'descending'
-                  : 'none'
-              "
+              v-for="(column, index) in usageColumns"
+              :key="column.field"
+              :aria-sort="sortField === column.field ? sortDirection : 'none'"
             >
-              <button type="button" @click="$emit('sort', 'allocatedBytes')">
-                <span>磁盘占用</span>
+              <button type="button" :title="column.hint" @click="$emit('sort', column.field)">
+                <span>{{ column.label }}</span>
                 <span
-                  v-if="sortField === 'allocatedBytes'"
+                  v-if="sortField === column.field"
                   class="sort-indicator"
                   :class="sortClass"
                   aria-hidden="true"
@@ -218,11 +242,11 @@ const invokeMenu = (action: "open" | "copy"): void => {
                 class="resize-handle"
                 role="separator"
                 tabindex="0"
-                aria-label="调整磁盘占用列宽度"
+                :aria-label="`调整${column.label}列宽度`"
                 title="拖动调整列宽；双击恢复默认"
-                @pointerdown="startResize($event, 2)"
-                @keydown.left.prevent="resizeWithKeyboard(2, -12)"
-                @keydown.right.prevent="resizeWithKeyboard(2, 12)"
+                @pointerdown="startResize($event, index + 2)"
+                @keydown.left.prevent="resizeWithKeyboard(index + 2, -12)"
+                @keydown.right.prevent="resizeWithKeyboard(index + 2, 12)"
                 @dblclick.stop="resetColumnWidths"
               />
             </th>
@@ -250,9 +274,9 @@ const invokeMenu = (action: "open" | "copy"): void => {
                 tabindex="0"
                 aria-label="调整文件数列宽度"
                 title="拖动调整列宽；双击恢复默认"
-                @pointerdown="startResize($event, 3)"
-                @keydown.left.prevent="resizeWithKeyboard(3, -12)"
-                @keydown.right.prevent="resizeWithKeyboard(3, 12)"
+                @pointerdown="startResize($event, 5)"
+                @keydown.left.prevent="resizeWithKeyboard(5, -12)"
+                @keydown.right.prevent="resizeWithKeyboard(5, 12)"
                 @dblclick.stop="resetColumnWidths"
               />
             </th>
@@ -280,9 +304,9 @@ const invokeMenu = (action: "open" | "copy"): void => {
                 tabindex="0"
                 aria-label="调整状态列宽度"
                 title="拖动调整列宽；双击恢复默认"
-                @pointerdown="startResize($event, 4)"
-                @keydown.left.prevent="resizeWithKeyboard(4, -12)"
-                @keydown.right.prevent="resizeWithKeyboard(4, 12)"
+                @pointerdown="startResize($event, 6)"
+                @keydown.left.prevent="resizeWithKeyboard(6, -12)"
+                @keydown.right.prevent="resizeWithKeyboard(6, 12)"
                 @dblclick.stop="resetColumnWidths"
               />
             </th>
@@ -294,6 +318,7 @@ const invokeMenu = (action: "open" | "copy"): void => {
             :key="row.fullPath"
             data-app-context-menu
             :class="{ selected: selectedSet.has(row.fullPath) }"
+            :data-status="statusTone(row)"
             tabindex="0"
             @click="$emit('toggle', row)"
             @dblclick="$emit('open', row)"
@@ -310,8 +335,11 @@ const invokeMenu = (action: "open" | "copy"): void => {
               />
             </td>
             <td class="align-left folder-name" :title="row.fullPath">
-              <span class="row-marker" :class="{ linked: row.isLink }" />
+              <span class="row-marker" />
               {{ row.name }}
+            </td>
+            <td :title="row.measured ? formatInteger(row.bytes) + ' 字节' : undefined">
+              {{ row.measured ? formatBytes(row.bytes) : "未扫描" }}
             </td>
             <td
               class="usage-cell"
@@ -322,7 +350,7 @@ const invokeMenu = (action: "open" | "copy"): void => {
               "
             >
               <span
-                v-if="row.measured"
+                v-if="row.measured && row.allocatedBytes > 0"
                 class="usage-bar"
                 :style="{ width: `${allocatedPercentage(row)}%` }"
               />
@@ -330,19 +358,18 @@ const invokeMenu = (action: "open" | "copy"): void => {
                 {{ row.measured ? formatBytes(row.allocatedBytes) : "未扫描" }}
               </span>
             </td>
+            <td
+              :class="{ growth: (row.changeBytes ?? 0) > 0, reduction: (row.changeBytes ?? 0) < 0 }"
+              :title="row.changeBytes == null ? '暂无可比较的扫描记录' : '实际占用变化 ' + changeLabel(row.changeBytes)"
+            >
+              {{ changeLabel(row.changeBytes) }}
+            </td>
             <td>{{ row.measured ? formatInteger(row.fileCount) : "—" }}</td>
             <td :title="row.linkTarget ?? row.note">
-              <span
-                class="status"
-                :class="{
-                  warning: row.errorCount > 0,
-                  linked: row.isLink,
-                  muted: !row.measured,
-                }"
-              >
+              <span class="status">
                 {{
                   row.isLink
-                    ? "目录链接"
+                    ? row.note || "普通链接"
                     : !row.measured
                       ? "未扫描"
                       : row.errorCount > 0
@@ -357,8 +384,8 @@ const invokeMenu = (action: "open" | "copy"): void => {
     </div>
     <EmptyState
       v-else
-      title="没有可显示的文件夹"
-      description="选择一个目录后会立即列出一级文件夹；扫描只在你主动开始时运行。"
+      :title="searching ? '没有匹配的文件夹' : '没有可显示的文件夹'"
+      :description="searching ? '换个关键词或清空搜索框。' : '选择目录后即可列出一级文件夹。'"
     />
   </div>
 
@@ -482,15 +509,15 @@ th button {
 }
 
 .usage-column-width {
-  width: 12ch;
+  width: 106px;
 }
 
 .count-column-width {
-  width: 14%;
+  width: 12%;
 }
 
 .status-column-width {
-  width: 18%;
+  width: 15%;
 }
 
 .sort-indicator {
@@ -575,23 +602,22 @@ tbody tr:focus-visible {
   height: 6px;
   margin-right: var(--space-2);
   border-radius: 50%;
-  background: var(--border-strong);
+  background: var(--status-color);
 }
 
-.row-marker.linked {
-  background: var(--warning);
-}
+tr[data-status="pending"] { --status-color: var(--text-secondary); }
+tr[data-status="scanned"] { --status-color: light-dark(#006c70, #63d5ce); }
+tr[data-status="moved"] { --status-color: light-dark(#116c26, #78c878); }
+tr[data-status="link"] { --status-color: light-dark(#175da3, #79bfff); }
+tr[data-status="cleanup"] { --status-color: light-dark(#8a5100, #f5c46b); }
+tr[data-status="missing"] { --status-color: light-dark(#b1241a, #ff8a7f); }
+tr[data-status="broken"] { --status-color: light-dark(#7733a5, #d4a1ff); }
+tr[data-status="unreadable"] { --status-color: light-dark(#a32263, #ff9dca); }
 
 .status {
-  color: var(--success);
+  color: var(--status-color);
 }
 
-.status.muted {
-  color: var(--text-disabled);
-}
-
-.status.warning,
-.status.linked {
-  color: var(--warning);
-}
+.growth { color: var(--danger); }
+.reduction { color: var(--success); }
 </style>

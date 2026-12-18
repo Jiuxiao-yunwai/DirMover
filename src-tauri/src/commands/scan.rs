@@ -16,9 +16,15 @@ use tauri::{State, ipc::Channel};
 use uuid::Uuid;
 
 #[tauri::command]
-pub async fn list_child_folders(path: String) -> AppResult<Vec<FolderRow>> {
+pub async fn list_child_folders(
+    path: String,
+    state: State<'_, AppState>,
+) -> AppResult<Vec<FolderRow>> {
+    let storage = state.storage().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        scanner::list_child_folders(Path::new(&path), &CancellationFlag::new())
+        let mut rows = scanner::list_child_folders(Path::new(&path), &CancellationFlag::new())?;
+        scanner::label_links(&mut rows, &storage.load_moves()?);
+        Ok(rows)
     })
     .await
     .map_err(|error| AppError::Task(format!("目录预览任务异常结束：{error}")))?
@@ -76,7 +82,10 @@ pub fn start_scan(
             }
         };
 
-        match scanner::scan_children(Path::new(&root), &cancellation, &progress) {
+        let result = state.storage().load_moves().and_then(|moves| {
+            scanner::scan_children(Path::new(&root), &moves, &cancellation, &progress)
+        });
+        match result {
             Ok(snapshot) => {
                 let summary = format!(
                     "扫描完成（{}）：{} 个一级文件夹",

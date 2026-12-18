@@ -62,6 +62,7 @@ export type FolderRow = {
   linkTarget: string | null;
   note: string;
   measured: boolean;
+  changeBytes?: number | null;
 };
 
 export type BootstrapData = {
@@ -98,12 +99,21 @@ export type SortField =
   | "name"
   | "bytes"
   | "allocatedBytes"
+  | "changeBytes"
   | "fileCount"
   | "status";
 
 export type SortDirection = "ascending" | "descending";
 
+export type SpaceEstimate = {
+  source: DriveInfo;
+  target: DriveInfo;
+  releasedBytes: number;
+  requiredBytes: number;
+};
+
 export type ScanQuery = {
+  search?: string;
   page: number;
   pageSize: number;
   sortField: SortField;
@@ -116,6 +126,7 @@ export type ScanPage = {
   engine: string;
   createdAtUtc: string;
   items: FolderRow[];
+  rootItems?: number;
   totalItems: number;
   page: number;
   pageSize: number;

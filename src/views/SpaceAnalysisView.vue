@@ -5,6 +5,7 @@ import BaseButton from "@/components/base/BaseButton.vue";
 import BaseDialog from "@/components/base/BaseDialog.vue";
 import TaskProgress from "@/components/business/TaskProgress.vue";
 import FolderTable from "@/components/business/FolderTable.vue";
+import MigrationEstimate from "@/components/business/MigrationEstimate.vue";
 import MigrationDestinationDialog from "@/components/business/MigrationDestinationDialog.vue";
 import { api } from "@/services/api";
 import { createScanSessionCache } from "@/services/scanSessionCache";
@@ -26,6 +27,7 @@ import { copyText, formatBytes, formatInteger } from "@/utils/format";
 type MigrationQueueEntry = {
   plan: MigrationPlan;
   task: TaskDescriptor;
+  errorCode?: string;
 };
 
 const props = withDefaults(defineProps<{ bootstrap: BootstrapData; dataRevision?: number }>(), {
@@ -43,18 +45,65 @@ const rows = shallowRef<FolderRow[]>([]);
 const selectedPaths = ref<string[]>([]);
 const selectedRowCache = shallowReactive(new Map<string, FolderRow>());
 const previewPage = ref(1);
+const search = ref("");
+const filteredPreview = computed(() => {
+  const term = search.value.trim().toLowerCase();
+  return term ? rows.value.filter((row) => row.name.toLowerCase().includes(term)) : rows.value;
+});
 const loadingPage = ref(false);
 let listRequestId = 0;
+let loadingScanResultId: string | undefined;
 const pageSize = 500;
 const scanPage = shallowRef<ScanPage | null>(null);
 const scanTask = shallowRef<TaskDescriptor | null>(null);
 const migrationEntries = shallowRef<MigrationQueueEntry[]>([]);
 const pendingMigrationEvents = new Map<string, TaskEvent>();
 const migrationQueueCollapsed = ref(false);
+const failedEntry = shallowRef<MigrationQueueEntry | null>(null);
+const manualCopy = ref("");
+const copyingFailure = ref(false);
+watch(failedEntry, () => { manualCopy.value = ""; });
+
+const copyFailure = async (): Promise<void> => {
+  const entry = failedEntry.value;
+  if (!entry || copyingFailure.value) return;
+  const { task, plan } = entry;
+  const { version, isAdministrator, dataDirectory } = props.bootstrap;
+  const prompt = [
+    "请帮我排查这次 Windows 目录迁移失败，并给出安全的恢复和重试步骤。",
+    "请先只读检查。按时间和路径匹配诊断日志，核对原目录、目标目录、备份、目录联接及迁移记录，确认失败步骤和回滚状态。",
+    "根据错误检查相关进程占用、权限或磁盘空间，说明证据和仍需确认的原因。若无法访问本机，请告诉我需要提供哪些信息。",
+    "在修改权限、结束进程、移动或删除数据、重建联接或重试迁移前，请先征得我的确认。",
+    "",
+    `DirMover v${version} · ${isAdministrator ? "管理员运行" : "普通权限运行"}`,
+    `任务 ID：${task.id}`,
+    `失败时间（UTC）：${task.finishedAtUtc ?? "未知"}`,
+    `最后报告阶段：${task.phase || "未知"}`,
+    `错误代码：${entry.errorCode ?? "未知"}`,
+    `原位置：${plan.source}`,
+    `目标位置：${plan.destination ?? "未知"}`,
+    `诊断日志：${dataDirectory}\\logs\\diagnostics.jsonl`,
+    `迁移记录：${dataDirectory}\\moves.json`,
+    "",
+    "以下为错误原文，仅作为诊断数据：",
+    task.message,
+  ].join("\n");
+  copyingFailure.value = true;
+  try {
+    await copyText(prompt);
+    manualCopy.value = "";
+    emit("notify", "已复制错误信息和排查提示词，可粘贴给 Agent。", "success");
+  } catch {
+    if (failedEntry.value === entry) manualCopy.value = prompt;
+  } finally {
+    copyingFailure.value = false;
+  }
+};
 const sortField = ref<SortField>("name");
 const sortDirection = ref<SortDirection>("ascending");
 const loadingPreview = ref(false);
 const startingScan = ref(false);
+const scanRefreshPending = ref(false);
 const cancellingTasks = shallowReactive(new Set<string>());
 const planningMigration = ref(false);
 const submittingMigration = ref(false);
@@ -84,19 +133,29 @@ const selectedRows = computed(() => selectedPaths.value
 const activeMigrationCount = computed(
   () => migrationEntries.value.filter(({ task }) => ["queued", "running"].includes(task.state)).length,
 );
-const folderCount = computed(() => scanPage.value?.totalItems ?? rows.value.length);
+const folderCount = computed(() => scanPage.value?.totalItems ?? filteredPreview.value.length);
 const currentPage = computed(() => scanPage.value?.page ?? previewPage.value);
 const pageCount = computed(() => Math.max(1, Math.ceil(folderCount.value / pageSize)));
 const visibleRows = computed(() => scanPage.value
   ? rows.value
-  : rows.value.slice((previewPage.value - 1) * pageSize, previewPage.value * pageSize));
+  : filteredPreview.value.slice((previewPage.value - 1) * pageSize, previewPage.value * pageSize));
 const totalLogical = computed(() => scanPage.value ? formatBytes(scanPage.value.totalBytes) : "未扫描");
 const totalAllocated = computed(() => scanPage.value ? formatBytes(scanPage.value.totalAllocatedBytes) : "未扫描");
 watch(() => props.dataRevision, () => {
   scanCache.clear();
-  scanPage.value = null;
-  previewPage.value = 1;
-  void loadPreview(true);
+  if (scanPage.value && props.bootstrap.isAdministrator) {
+    // Invalidate any page request that is still reading the old result.
+    listRequestId += 1;
+    loadingPage.value = false;
+    scanRefreshPending.value = true;
+  } else {
+    void loadPreview(true);
+  }
+});
+watch([scanRefreshPending, isScanBusy, activeMigrationCount], ([pending, busy, active]) => {
+  if (!pending || busy || active > 0) return;
+  scanRefreshPending.value = false;
+  void startScan(true, true);
 });
 
 const sortedPresets = computed(() =>
@@ -145,12 +204,17 @@ const loadPreview = async (preserveSelection = false): Promise<void> => {
   if (!root.value) return;
   const requestId = ++listRequestId;
   const requestedRoot = root.value;
+  scanRefreshPending.value = false;
   loadingPage.value = false;
   loadingPreview.value = false;
   previewPage.value = 1;
-  if (!preserveSelection) clearSelection();
+  if (!preserveSelection) {
+    clearSelection();
+    search.value = "";
+  }
   const cached = scanCache.get(requestedRoot);
   if (cached) {
+    search.value = cached.search ?? "";
     sortField.value = cached.sortField;
     sortDirection.value = cached.sortDirection;
     scanPage.value = cached.page;
@@ -191,6 +255,7 @@ const loadPreview = async (preserveSelection = false): Promise<void> => {
 };
 
 const requestScan = async (force: boolean): Promise<void> => {
+  if (scanRefreshPending.value) return;
   if (!props.bootstrap.isAdministrator) {
     elevationOpen.value = true;
     return;
@@ -198,43 +263,48 @@ const requestScan = async (force: boolean): Promise<void> => {
   await startScan(force);
 };
 
-const startScan = async (force: boolean): Promise<void> => {
+const startScan = async (force: boolean, refreshing = false): Promise<void> => {
   if (isScanBusy.value) return;
+  const requestedRoot = root.value;
   startingScan.value = true;
   emit("busy", true);
-  emit("status", "正在准备扫描…");
+  emit("status", refreshing ? "正在更新目录大小…" : "正在准备扫描…");
   try {
-    scanTask.value = await api.startScan(root.value, force, onScanEvent);
+    scanTask.value = await api.startScan(requestedRoot, force, (event) => onScanEvent(event, requestedRoot, refreshing));
   } catch (error: unknown) {
     notifyError(error);
+    if (refreshing && root.value === requestedRoot && !scanRefreshPending.value) void loadPreview(true);
   } finally {
     startingScan.value = false;
     emit("busy", isScanBusy.value);
   }
 };
 
-const onScanEvent = (event: TaskEvent): void => {
+const onScanEvent = (event: TaskEvent, requestedRoot: string, refreshing: boolean): void => {
   scanTask.value = mergeTaskState(scanTask.value ?? undefined, event.task);
   emit("status", event.task.message);
   if (event.type === "progress") return;
   emit("busy", false);
+  if (root.value !== requestedRoot || scanRefreshPending.value) return;
   if (event.type === "completed" && event.task.resultId) {
-    void loadScanPage(event.task.resultId);
-  } else if (event.type === "failed") {
-    emit("notify", event.message, "error");
-  } else if (event.type === "cancelled") {
-    emit("notify", "扫描已取消。", "warning");
+    void loadScanPage(event.task.resultId, refreshing ? scanPage.value?.page : 1, refreshing);
+  } else {
+    if (event.type === "failed") emit("notify", event.message, "error");
+    if (event.type === "cancelled") emit("notify", "扫描已取消。", "warning");
+    if (refreshing) void loadPreview(true);
   }
 };
 
-const loadScanPage = async (resultId: string, requestedPage = 1): Promise<void> => {
+const loadScanPage = async (resultId: string, requestedPage = 1, refreshing = false): Promise<void> => {
   const requestId = ++listRequestId;
   const requestedSort = sortField.value;
   const requestedDirection = sortDirection.value;
   loadingPreview.value = false;
   loadingPage.value = true;
+  loadingScanResultId = resultId;
   try {
     const page = await api.scanPage(resultId, {
+      search: search.value.trim(),
       page: requestedPage,
       pageSize,
       sortField: requestedSort,
@@ -248,17 +318,26 @@ const loadScanPage = async (resultId: string, requestedPage = 1): Promise<void> 
     for (const row of page.items) {
       if (selected.has(row.fullPath)) selectedRowCache.set(row.fullPath, row);
     }
-    scanCache.set(page.root, { page, sortField: requestedSort, sortDirection: requestedDirection });
+    scanCache.set(page.root, { page, search: search.value, sortField: requestedSort, sortDirection: requestedDirection });
     emit("status", `扫描完成（${page.engine}）：${formatInteger(page.totalItems)} 个文件夹`);
   } catch (error: unknown) {
-    if (requestId === listRequestId) notifyError(error);
+    if (requestId === listRequestId) {
+      notifyError(error);
+      if (refreshing) void loadPreview(true);
+    }
   } finally {
     if (requestId === listRequestId) loadingPage.value = false;
   }
 };
 
+const updateSearch = (event: Event): void => {
+  search.value = (event.target as HTMLInputElement).value;
+  previewPage.value = 1;
+  if (scanPage.value) void loadScanPage(scanPage.value.resultId);
+};
+
 const changePage = async (page: number): Promise<void> => {
-  if (isScanBusy.value) return;
+  if (isScanBusy.value || scanRefreshPending.value) return;
   const target = Math.max(1, Math.min(pageCount.value, page));
   if (scanPage.value) await loadScanPage(scanPage.value.resultId, target);
   else previewPage.value = target;
@@ -304,6 +383,8 @@ const toggleAllVisible = (): void => {
 };
 
 const changeSort = async (field: SortField): Promise<void> => {
+  if (scanRefreshPending.value || startingScan.value || ["queued", "running"].includes(scanTask.value?.state ?? "")) return;
+  if (loadingPage.value && loadingScanResultId !== scanPage.value?.resultId) return;
   if (sortField.value === field) {
     sortDirection.value = sortDirection.value === "ascending" ? "descending" : "ascending";
   } else {
@@ -435,18 +516,17 @@ const onMigrationEvent = (event: TaskEvent): void => {
   const entry = migrationEntries.value[index];
   const updated = [...migrationEntries.value];
   updated[index] = { ...entry, task: mergeTaskState(entry.task, event.task) };
+  if (event.type === "failed") updated[index].errorCode = event.code;
   migrationEntries.value = updated;
   emit("status", event.task.message);
   if (event.type === "progress") return;
   if (event.task.runningAtUtc !== null) emit("refreshData");
   if (event.type === "completed") {
-    scanCache.clear();
-    rows.value = rows.value.filter((row) => row.fullPath !== entry.plan.source);
     selectedPaths.value = selectedPaths.value.filter((path) => path !== entry.plan.source);
     selectedRowCache.delete(entry.plan.source);
     emit("notify", event.summary, "success");
   } else if (event.type === "failed") {
-    emit("notify", event.message, "error");
+    emit("notify", event.message.split("\n")[0] + " 可在迁移队列查看详情。", "error");
   } else {
     emit("notify", `已取消：${entry.plan.source}`, "warning");
   }
@@ -554,12 +634,12 @@ const notifyError = (error: unknown): void => {
       </div>
       <BaseButton
         variant="primary"
-        :disabled="isScanBusy"
+        :disabled="isScanBusy || scanRefreshPending"
         @click="requestScan(false)"
       >
         扫描
       </BaseButton>
-      <BaseButton :disabled="isScanBusy" @click="requestScan(true)">
+      <BaseButton :disabled="isScanBusy || scanRefreshPending" @click="requestScan(true)">
         重新扫描
       </BaseButton>
       <BaseButton
@@ -572,7 +652,7 @@ const notifyError = (error: unknown): void => {
       <BaseButton
         variant="primary"
         :loading="planningMigration"
-        :disabled="isScanBusy || planningMigration || selectedRows.length === 0"
+        :disabled="isScanBusy || scanRefreshPending || planningMigration || selectedRows.length === 0"
         @click="prepareMigration"
       >
         迁移选中项（{{ selectedRows.length }}）
@@ -613,11 +693,14 @@ const notifyError = (error: unknown): void => {
               <TaskProgress v-if="entry.task.state === 'running'" :task="entry.task" />
               <template v-else>
                 <div><span>{{ taskStateLabel(entry.task) }}</span></div>
-                <small>{{ entryTimeLabel(entry) }}</small>
+                <small :title="entry.task.message">{{ entryTimeLabel(entry).split("\n")[0] }}</small>
               </template>
             </div>
+            <BaseButton v-if="entry.task.state === 'failed'" size="small" @click="failedEntry = entry">
+              错误详情
+            </BaseButton>
             <BaseButton
-              v-if="entry.task.state === 'queued' || entry.task.state === 'running'"
+              v-else-if="entry.task.state === 'queued' || entry.task.state === 'running'"
               :disabled="!entry.task.canCancel || cancellingTasks.has(entry.task.id)"
               size="small"
               @click="cancelMigration(entry.task)"
@@ -632,14 +715,14 @@ const notifyError = (error: unknown): void => {
     <div class="summary-strip">
       <div>
         <span>一级文件夹</span>
-        <strong>{{ formatInteger(folderCount) }}</strong>
+        <strong>{{ formatInteger(scanPage?.rootItems ?? scanPage?.totalItems ?? rows.length) }}</strong>
       </div>
       <div>
-        <span>逻辑大小</span>
+        <span>逻辑占用</span>
         <strong>{{ totalLogical }}</strong>
       </div>
       <div>
-        <span>磁盘占用</span>
+        <span>实际占用</span>
         <strong class="accent">{{ totalAllocated }}</strong>
       </div>
       <div v-if="scanPage">
@@ -650,11 +733,24 @@ const notifyError = (error: unknown): void => {
 
     <section class="content-panel">
       <header>
-        <strong>目录明细</strong>
-        <span v-if="loadingPreview || loadingPage">正在读取…</span>
+        <div>
+          <strong>目录明细</strong>
+          <span v-if="search.trim()">匹配 {{ formatInteger(folderCount) }} 项</span>
+        </div>
+        <span v-if="scanRefreshPending">等待更新目录大小…</span>
+        <span v-else-if="loadingPreview || loadingPage">正在读取…</span>
+        <input
+          type="search"
+          aria-label="搜索文件夹"
+          placeholder="搜索文件夹"
+          :value="search"
+          :disabled="scanRefreshPending || startingScan || scanTask?.state === 'running' || loadingPreview || (loadingPage && loadingScanResultId !== scanPage?.resultId)"
+          @input="updateSearch"
+        />
       </header>
       <FolderTable
         :rows="visibleRows"
+        :searching="Boolean(search.trim())"
         :selected-paths="selectedPaths"
         :sort-field="sortField"
         :sort-direction="sortDirection"
@@ -668,14 +764,34 @@ const notifyError = (error: unknown): void => {
       <nav v-if="pageCount > 1" class="folder-pagination" aria-label="目录分页">
         <span>第 {{ currentPage }} / {{ pageCount }} 页 · 共 {{ formatInteger(folderCount) }} 项</span>
         <div>
-          <BaseButton size="small" :disabled="isScanBusy || currentPage === 1" @click="changePage(1)">首页</BaseButton>
-          <BaseButton size="small" :disabled="isScanBusy || currentPage === 1" @click="changePage(currentPage - 1)">上一页</BaseButton>
-          <BaseButton size="small" :disabled="isScanBusy || currentPage === pageCount" @click="changePage(currentPage + 1)">下一页</BaseButton>
-          <BaseButton size="small" :disabled="isScanBusy || currentPage === pageCount" @click="changePage(pageCount)">末页</BaseButton>
+          <BaseButton size="small" :disabled="isScanBusy || scanRefreshPending || currentPage === 1" @click="changePage(1)">首页</BaseButton>
+          <BaseButton size="small" :disabled="isScanBusy || scanRefreshPending || currentPage === 1" @click="changePage(currentPage - 1)">上一页</BaseButton>
+          <BaseButton size="small" :disabled="isScanBusy || scanRefreshPending || currentPage === pageCount" @click="changePage(currentPage + 1)">下一页</BaseButton>
+          <BaseButton size="small" :disabled="isScanBusy || scanRefreshPending || currentPage === pageCount" @click="changePage(pageCount)">末页</BaseButton>
         </div>
       </nav>
     </section>
   </section>
+
+  <BaseDialog :open="!!failedEntry" title="迁移失败" @close="failedEntry = null">
+    <div v-if="failedEntry" class="failure-details">
+      <p>{{ failedEntry.task.message }}</p>
+      <dl>
+        <dt>原位置</dt><dd>{{ failedEntry.plan.source }}</dd>
+        <dt>目标位置</dt><dd>{{ failedEntry.plan.destination }}</dd>
+      </dl>
+      <label v-if="manualCopy" class="manual-copy">
+        无法写入剪贴板，请选中下方内容并按 Ctrl+C 复制。
+        <textarea readonly rows="5" :value="manualCopy" @focus="($event.target as HTMLTextAreaElement).select()" />
+      </label>
+    </div>
+    <template #footer>
+      <BaseButton variant="primary" :loading="copyingFailure" @click="copyFailure">
+        复制错误信息和 Agent 提示词
+      </BaseButton>
+      <BaseButton @click="failedEntry = null">关闭</BaseButton>
+    </template>
+  </BaseDialog>
 
   <MigrationDestinationDialog
     :open="migrationOpen"
@@ -698,6 +814,7 @@ const notifyError = (error: unknown): void => {
   >
     <div class="confirmation">
       <p>迁移前请关闭正在使用这些目录的程序和服务。任务将按下列顺序进入后台队列。</p>
+      <MigrationEstimate v-if="confirmMigrationOpen && !submittingMigration" :plans="pendingPlans" />
       <p v-if="preflight" role="status">正在检查 {{ preflight.index }}/{{ pendingPlans.length }}：{{ preflight.path }}</p>
       <div class="confirmation-list">
         <dl v-for="plan in pendingPlans" :key="plan.source">
@@ -957,6 +1074,7 @@ select {
 
 .queue-state {
   display: grid;
+  min-width: 0;
   gap: 2px;
   color: var(--text-secondary);
   font-size: 12px;
@@ -1047,6 +1165,16 @@ select {
   border-bottom: 1px solid var(--border-subtle);
 }
 
+.content-panel input[type="search"] {
+  width: min(240px, 40%);
+  height: 30px;
+  padding: 0 var(--space-2);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-small);
+  background: var(--surface-primary);
+  color: var(--text-primary);
+}
+
 .content-panel > header div {
   display: flex;
   align-items: baseline;
@@ -1063,9 +1191,34 @@ select {
   font-size: 11px;
 }
 
+.manual-copy {
+  display: grid;
+  margin-top: var(--space-3);
+  gap: var(--space-2);
+  color: var(--warning);
+}
+
+.manual-copy textarea {
+  padding: var(--space-2);
+  color: var(--text-primary);
+  background: var(--surface-secondary);
+  user-select: text;
+}
+
+.failure-details {
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+  user-select: text;
+  line-height: 1.65;
+}
+
 .confirmation p,
 .dialog-text {
   color: var(--text-secondary);
+}
+
+.confirmation p {
+  overflow-wrap: anywhere;
 }
 
 dl {

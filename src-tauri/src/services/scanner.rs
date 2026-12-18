@@ -4,8 +4,9 @@ mod enumeration;
 
 use crate::{
     error::{AppError, AppResult},
-    models::{FolderRow, LinkRow, ScanProgress, ScanSnapshot},
+    models::{FolderRow, LinkRow, MoveRecord, ScanProgress, ScanSnapshot},
     platform,
+    services::{migration, storage_planner},
     tasks::CancellationFlag,
 };
 use chrono::Utc;
@@ -84,6 +85,7 @@ pub fn list_child_folders(
             } else {
                 "未扫描".to_string()
             },
+            change_bytes: None,
             measured: false,
         });
     }
@@ -91,12 +93,202 @@ pub fn list_child_folders(
     Ok(rows)
 }
 
+pub fn label_links(rows: &mut [FolderRow], moves: &[MoveRecord]) {
+    for row in rows.iter_mut().filter(|row| row.is_link) {
+        let source = Path::new(&row.full_path);
+        let record = moves
+            .iter()
+            .find(|record| storage_planner::paths_equal(source, Path::new(&record.source)));
+        row.note = match record {
+            Some(record) if migration::is_active(record) => {
+                if record.stage == crate::models::migration::stage::CLEANUP_PENDING {
+                    "备份待清理"
+                } else {
+                    "已迁移"
+                }
+            }
+            Some(record) if !Path::new(&record.destination).exists() => "目标丢失",
+            Some(_) => "链接异常",
+            None if matches!(source.try_exists(), Ok(false)) => "目标丢失",
+            None => "普通链接",
+        }
+        .into();
+    }
+}
+
 pub fn scan_children(
     root: &Path,
+    moves: &[MoveRecord],
     cancellation: &CancellationFlag,
     progress: &(dyn Fn(ScanProgress) + Send + Sync),
 ) -> AppResult<ScanSnapshot> {
-    scan_children_with_probe(root, cancellation, progress, SMALL_TREE_PROBE_TIME)
+    let local_progress = |update: ScanProgress| {
+        if update.phase != "complete" {
+            progress(update);
+        }
+    };
+    let mut snapshot =
+        scan_children_with_probe(root, cancellation, &local_progress, SMALL_TREE_PROBE_TIME)?;
+    label_links(&mut snapshot.folders, moves);
+    let mut volumes = std::collections::BTreeMap::<String, Vec<(usize, &Path)>>::new();
+    for record in moves {
+        cancellation.check()?;
+        let source = Path::new(&record.source);
+        if !storage_planner::same_or_inside(source, root) {
+            continue;
+        }
+        let Some(name) = source.components().nth(root.components().count()) else {
+            continue;
+        };
+        let Some(row) = snapshot.folders.iter().position(|row| {
+            row.name
+                .eq_ignore_ascii_case(&name.as_os_str().to_string_lossy())
+        }) else {
+            continue;
+        };
+        let target = Path::new(&record.destination);
+        if !migration::is_active(record) || platform::is_reparse_point(target).unwrap_or(true) {
+            continue;
+        }
+        let volume = target
+            .components()
+            .next()
+            .map(|part| part.as_os_str().to_string_lossy().to_uppercase())
+            .unwrap_or_default();
+        volumes.entry(volume).or_default().push((row, target));
+    }
+    // Avoid concurrent MFT reads on partitions sharing a disk. Cap peak memory at two indexes.
+    let mut disks = std::collections::BTreeMap::new();
+    for batch in volumes.into_values() {
+        let disk = platform::physical_disk_location(batch[0].1)
+            .ok()
+            .map(|location| location.0);
+        disks.entry(disk).or_insert_with(Vec::new).push(batch);
+    }
+    let groups = disks.into_values().collect::<Vec<_>>();
+    for pair in groups.chunks(2) {
+        let scan_disk =
+            |batches: &Vec<Vec<(usize, &Path)>>| -> AppResult<Vec<(usize, FolderStats)>> {
+                let mut results = Vec::new();
+                for batch in batches {
+                    cancellation.check()?;
+                    let paths = batch.iter().map(|(_, path)| *path).collect::<Vec<_>>();
+                    let stats = measure_targets(&paths, cancellation, progress)?;
+                    results.extend(batch.iter().map(|(row, _)| *row).zip(stats));
+                }
+                Ok(results)
+            };
+        let results = std::thread::scope(|scope| -> AppResult<_> {
+            let other = pair
+                .get(1)
+                .map(|group| scope.spawn(move || scan_disk(group)));
+            let mut results = scan_disk(&pair[0])?;
+            if let Some(worker) = other {
+                results.extend(
+                    worker
+                        .join()
+                        .map_err(|_| AppError::Task("迁移目录统计线程异常结束。".into()))??,
+                );
+            }
+            Ok(results)
+        })?;
+        for (index, stats) in results {
+            let row = &mut snapshot.folders[index];
+            row.bytes = row.bytes.saturating_add(stats.bytes);
+            row.file_count = row.file_count.saturating_add(stats.files);
+            row.error_count = row.error_count.saturating_add(stats.errors);
+        }
+    }
+    cancellation.check()?;
+    progress(ScanProgress {
+        percentage: Some(100),
+        phase: "complete".into(),
+        message: "扫描完成".into(),
+    });
+    Ok(snapshot)
+}
+
+fn measure_targets(
+    paths: &[&Path],
+    cancellation: &CancellationFlag,
+    progress: &(dyn Fn(ScanProgress) + Send + Sync),
+) -> AppResult<Vec<FolderStats>> {
+    cancellation.check()?;
+    let Some(first) = paths.first() else {
+        return Ok(Vec::new());
+    };
+    let mut small = paths.len() <= 3;
+    if small {
+        for path in paths {
+            if !has_small_tree(
+                path,
+                cancellation,
+                SMALL_TREE_MAX_ENTRIES / paths.len(),
+                SMALL_TREE_PROBE_TIME,
+            )? {
+                small = false;
+                break;
+            }
+        }
+    }
+    if !small {
+        let label = first
+            .components()
+            .next()
+            .map(|part| part.as_os_str().to_string_lossy())
+            .unwrap_or_default();
+        let report = |mut update: ScanProgress| {
+            update.message = format!(
+                "{} 已迁移目录（{} 项） · {}",
+                label,
+                paths.len(),
+                update.message
+            );
+            progress(update);
+        };
+        match platform::scan_mft_targets(
+            paths,
+            migration::MIGRATION_MARKER_FILE_NAME,
+            cancellation,
+            &report,
+        ) {
+            Ok(totals) => {
+                return Ok(totals
+                    .into_iter()
+                    .map(|(bytes, files)| FolderStats {
+                        bytes,
+                        files,
+                        ..Default::default()
+                    })
+                    .collect());
+            }
+            Err(AppError::Cancelled) => return Err(AppError::Cancelled),
+            Err(_) => progress(ScanProgress {
+                percentage: None,
+                phase: "fallback".into(),
+                message: format!("{label} 迁移目录 MFT 统计不可用，切换到兼容扫描…"),
+            }),
+        }
+    }
+    paths
+        .iter()
+        .map(|target| {
+            cancellation.check()?;
+            progress(ScanProgress {
+                percentage: None,
+                phase: "migration-size".into(),
+                message: format!("正在统计已迁移目录的逻辑占用：{}", target.display()),
+            });
+            let stats = measure_with(
+                target,
+                cancellation,
+                Some(migration::MIGRATION_MARKER_FILE_NAME),
+                |entry| Ok(classify_entry(&entry.metadata()?, || 0)),
+            );
+            cancellation.check()?;
+            Ok(stats)
+        })
+        .collect()
 }
 
 fn scan_children_with_probe(
@@ -149,6 +341,7 @@ fn scan_children_with_probe(
                             } else {
                                 "MFT 极速扫描".to_string()
                             },
+                            change_bytes: None,
                             measured: true,
                         }
                     })
@@ -239,6 +432,26 @@ fn has_small_tree(
     Ok(started.elapsed() < time_limit)
 }
 
+/// Estimate source allocation and target cluster usage in a single walk.
+pub fn estimate_space(root: &Path, target_unit: u64) -> AppResult<(u64, u64)> {
+    let mut target_bytes = 0_u64;
+    let stats = measure_with(root, &CancellationFlag::new(), None, |entry| {
+        let item = measure_cached_entry(entry)?;
+        if let MeasureEntry::File { bytes, .. } = item {
+            target_bytes = target_bytes
+                .saturating_add(bytes.div_ceil(target_unit).saturating_mul(target_unit));
+        }
+        Ok(item)
+    });
+    if stats.errors > 0 || stats.links > 0 {
+        return Err(AppError::Conflict(format!(
+            "{} 含链接或不可读项目，无法完整估算。",
+            root.display()
+        )));
+    }
+    Ok((stats.allocated_bytes, target_bytes))
+}
+
 /// Reuse the metadata returned by Windows directory enumeration. This avoids
 /// opening every entry again and querying allocation information that migration
 /// never consumes. Reparse points are still classified without following them;
@@ -252,7 +465,7 @@ pub fn measure_for_volume(
     cancellation: &CancellationFlag,
     unit: u64,
 ) -> MigrationStats {
-    let stats = measure_with(root, cancellation, |entry| {
+    let stats = measure_with(root, cancellation, None, |entry| {
         let metadata = entry.metadata()?;
         Ok(classify_entry(&metadata, || {
             metadata.len().div_ceil(unit).saturating_mul(unit)
@@ -270,7 +483,8 @@ pub fn measure_for_volume(
 fn measure_with(
     root: &Path,
     cancellation: &CancellationFlag,
-    inspect: impl Fn(&fs::DirEntry) -> AppResult<MeasureEntry>,
+    excluded_root_file: Option<&str>,
+    mut inspect: impl FnMut(&fs::DirEntry) -> AppResult<MeasureEntry>,
 ) -> FolderStats {
     let mut stats = FolderStats::default();
     let mut stack = vec![root.to_path_buf()];
@@ -278,6 +492,7 @@ fn measure_with(
         if cancellation.is_cancelled() {
             break;
         }
+        let excluded = excluded_root_file.filter(|_| current == root);
         let entries = match fs::read_dir(current) {
             Ok(entries) => entries,
             Err(_) => {
@@ -296,6 +511,9 @@ fn measure_with(
                     continue;
                 }
             };
+            if excluded.is_some_and(|name| entry.file_name() == name) {
+                continue;
+            }
             match inspect(&entry) {
                 Ok(MeasureEntry::Link) => stats.links += 1,
                 Ok(MeasureEntry::Directory) => stack.push(entry.path()),

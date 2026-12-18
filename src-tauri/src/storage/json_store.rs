@@ -91,6 +91,37 @@ impl Storage {
         write_json_atomic(&self.paths.settings, settings)
     }
 
+    pub fn track_usage(&self, snapshot: &mut crate::models::ScanSnapshot) -> AppResult<()> {
+        use std::collections::HashMap;
+        let _guard = self.lock()?;
+        let path = self.paths.root.join("scan-history.json");
+        let mut history: Vec<(String, HashMap<String, u64>)> =
+            read_json_or_default(&path, "扫描历史")?;
+        let root = normalized_text(&snapshot.root);
+        let mut sizes = history
+            .iter()
+            .position(|(key, _)| key == &root)
+            .map(|index| history.remove(index).1)
+            .unwrap_or_default();
+        let mut current = HashMap::new();
+        for row in &mut snapshot.folders {
+            let name = row.name.to_lowercase();
+            let previous = sizes.remove(&name);
+            row.change_bytes = None;
+            if row.error_count == 0 && row.measured {
+                row.change_bytes = previous.and_then(|old| {
+                    i64::try_from(i128::from(row.allocated_bytes) - i128::from(old)).ok()
+                });
+                current.insert(name, row.allocated_bytes);
+            } else if let Some(old) = previous {
+                current.insert(name, old);
+            }
+        }
+        history.insert(0, (root, current));
+        history.truncate(8);
+        write_json_atomic(&path, &history)
+    }
+
     pub fn load_moves(&self) -> AppResult<Vec<MoveRecord>> {
         let _guard = self.lock()?;
         read_json_or_default(&self.paths.moves, "迁移记录")
@@ -237,6 +268,39 @@ mod tests {
     use chrono::Utc;
     use std::{collections::BTreeMap, fs};
     use uuid::Uuid;
+
+    #[test]
+    fn usage_history_survives_restart_and_skips_incomplete_measurements() {
+        let dir = crate::test_support::TestDir::new("history");
+        let paths = StoragePaths {
+            settings: dir.0.join("settings.json"),
+            moves: dir.0.join("moves.json"),
+            links: dir.0.join("links.json"),
+            root: dir.0.clone(),
+        };
+        let root = dir.0.join("scan");
+        fs::create_dir_all(root.join("child")).unwrap();
+        let mut snapshot = crate::services::scanner::scan_children_by_enumeration(
+            &root,
+            &crate::tasks::CancellationFlag::new(),
+            &|_| {},
+        )
+        .unwrap();
+        for (bytes, errors, expected) in [
+            (200, 0, None),
+            (0, 1, None),
+            (150, 0, Some(-50)),
+            (160, 0, Some(10)),
+        ] {
+            snapshot.folders[0].allocated_bytes = bytes;
+            snapshot.folders[0].error_count = errors;
+            Storage::new(paths.clone())
+                .unwrap()
+                .track_usage(&mut snapshot)
+                .unwrap();
+            assert_eq!(snapshot.folders[0].change_bytes, expected);
+        }
+    }
 
     #[test]
     fn separate_storage_instances_serialize_writes_but_allow_startup_during_operations() {

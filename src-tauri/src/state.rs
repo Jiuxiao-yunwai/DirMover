@@ -87,16 +87,17 @@ impl AppState {
         Ok(self.scan_cache()?.generation)
     }
 
-    pub fn publish_scan(&self, snapshot: ScanSnapshot, generation: u64) -> AppResult<Uuid> {
-        let snapshot = Arc::new(CachedScan::new(snapshot));
+    pub fn publish_scan(&self, mut snapshot: ScanSnapshot, generation: u64) -> AppResult<Uuid> {
         let mut cache = self.scan_cache()?;
         cache.check_generation(generation)?;
         // Serialize publication with invalidation, including persisted links.
-        self.storage.replace_links_for_root(
-            std::path::Path::new(&snapshot.snapshot.root),
-            &snapshot.snapshot.links,
-        )?;
-        cache.insert(snapshot, generation)
+        self.storage
+            .replace_links_for_root(std::path::Path::new(&snapshot.root), &snapshot.links)?;
+        if let Err(error) = self.storage.track_usage(&mut snapshot) {
+            snapshot.engine.push_str("（扫描历史不可用）");
+            eprintln!("扫描历史更新失败：{error}");
+        }
+        cache.insert(Arc::new(CachedScan::new(snapshot)), generation)
     }
 
     pub fn find_scan_by_root(&self, root: &str) -> AppResult<Option<Arc<CachedScan>>> {

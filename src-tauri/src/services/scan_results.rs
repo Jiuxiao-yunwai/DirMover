@@ -42,6 +42,7 @@ impl CachedScan {
             SortField::Name => order.sort_by_cached_key(|&index| rows[index].name.to_lowercase()),
             SortField::Bytes => order.sort_by_key(|&index| rows[index].bytes),
             SortField::AllocatedBytes => order.sort_by_key(|&index| rows[index].allocated_bytes),
+            SortField::ChangeBytes => order.sort_by_key(|&index| rows[index].change_bytes),
             SortField::FileCount => order.sort_by_key(|&index| rows[index].file_count),
             SortField::Status => {
                 order.sort_by(|&left, &right| rows[left].note.cmp(&rows[right].note))
@@ -54,13 +55,31 @@ impl CachedScan {
 
     pub fn page(&self, query: ScanQuery) -> AppResult<ScanPage> {
         let page_size = query.page_size.clamp(20, 500);
-        let total_items = self.snapshot.folders.len();
+        let sorted = self.order(query.sort_field)?;
+        let search = query.search.trim().to_lowercase();
+        let matches;
+        let order = if search.is_empty() {
+            sorted.as_slice()
+        } else {
+            matches = sorted
+                .iter()
+                .copied()
+                .filter(|&index| {
+                    self.snapshot.folders[index]
+                        .name
+                        .to_lowercase()
+                        .contains(&search)
+                })
+                .collect::<Vec<_>>();
+            matches.as_slice()
+        };
+        let total_items = order.len();
         let page = query
             .page
             .max(1)
             .min(total_items.div_ceil(page_size).max(1));
         let start = (page - 1) * page_size;
-        let order = self.order(query.sort_field)?;
+
         let row_at = |position: usize| {
             let offset = if matches!(query.sort_direction, SortDirection::Descending) {
                 total_items - 1 - position
@@ -78,6 +97,7 @@ impl CachedScan {
             engine: self.snapshot.engine.clone(),
             created_at_utc: self.snapshot.created_at_utc,
             items,
+            root_items: self.snapshot.folders.len(),
             total_items,
             page,
             page_size,
@@ -118,6 +138,7 @@ mod tests {
                     is_link: false,
                     link_target: None,
                     note: (index % 3).to_string(),
+                    change_bytes: None,
                     measured: true,
                 })
                 .collect(),
@@ -140,6 +161,7 @@ mod tests {
                     SortField::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
                     SortField::Bytes => a.bytes.cmp(&b.bytes),
                     SortField::AllocatedBytes => a.allocated_bytes.cmp(&b.allocated_bytes),
+                    SortField::ChangeBytes => a.change_bytes.cmp(&b.change_bytes),
                     SortField::FileCount => a.file_count.cmp(&b.file_count),
                     SortField::Status => a.note.cmp(&b.note),
                 });
@@ -154,6 +176,7 @@ mod tests {
                             page_size: 500,
                             sort_field: field,
                             sort_direction: direction,
+                            search: String::new(),
                         })
                         .unwrap();
                     assert_eq!(result.total_items, 1503);
@@ -167,6 +190,21 @@ mod tests {
                 &cached.order(field).unwrap()
             ));
         }
+    }
+
+    #[test]
+    fn search_filters_before_pagination_and_keeps_root_totals() {
+        let cached = CachedScan::new(sample(1503));
+        let page = cached
+            .page(ScanQuery {
+                search: " FOLDER-01502 ".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(page.total_items, 1);
+        assert_eq!(page.root_items, 1503);
+        assert_eq!(page.items[0].bytes, 1502);
+        assert_eq!(page.total_bytes, cached.snapshot.total_bytes());
     }
 
     #[test]

@@ -1,6 +1,6 @@
 [package]
 name = "dirmover"
-version = "2.3.0"
+version = "2.4.0-dev.6"
 description = "A safe, fast Windows directory migration tool"
 authors = ["DirMover contributors"]
 edition = "2024"

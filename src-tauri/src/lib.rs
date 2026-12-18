@@ -36,6 +36,7 @@ pub fn run() {
             commands::migration::start_migrations,
             commands::migration::start_restore,
             commands::migration::recover_move,
+            commands::migration::estimate_migration,
             commands::migration::measure_move,
             commands::migration::list_moves
         ])

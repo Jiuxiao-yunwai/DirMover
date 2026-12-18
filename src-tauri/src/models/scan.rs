@@ -15,6 +15,8 @@ pub struct FolderRow {
     pub is_link: bool,
     pub link_target: Option<String>,
     pub note: String,
+    #[serde(default)]
+    pub change_bytes: Option<i64>,
     pub measured: bool,
 }
 
@@ -110,6 +112,7 @@ pub enum SortField {
     Name,
     Bytes,
     AllocatedBytes,
+    ChangeBytes,
     FileCount,
     Status,
 }
@@ -125,6 +128,8 @@ pub enum SortDirection {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScanQuery {
+    #[serde(default)]
+    pub search: String,
     #[serde(default = "default_page")]
     pub page: usize,
     #[serde(default = "default_page_size")]
@@ -146,6 +151,7 @@ const fn default_page_size() -> usize {
 impl Default for ScanQuery {
     fn default() -> Self {
         Self {
+            search: String::new(),
             page: default_page(),
             page_size: default_page_size(),
             sort_field: SortField::default(),
@@ -195,6 +201,7 @@ mod tests {
                 is_link: false,
                 link_target: None,
                 note: String::new(),
+                change_bytes: None,
                 measured: true,
             }],
             links: Vec::new(),
@@ -226,6 +233,7 @@ pub struct ScanPage {
     pub engine: String,
     pub created_at_utc: DateTime<Utc>,
     pub items: Vec<FolderRow>,
+    pub root_items: usize,
     pub total_items: usize,
     pub page: usize,
     pub page_size: usize,

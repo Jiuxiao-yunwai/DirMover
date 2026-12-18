@@ -96,6 +96,8 @@ onBeforeUnmount(() => document.removeEventListener("keydown", onKeydown));
 }
 
 .dialog {
+  display: flex;
+  flex-direction: column;
   max-width: min(100%, 720px);
   max-height: min(88vh, 760px);
   overflow: hidden;
@@ -113,6 +115,7 @@ onBeforeUnmount(() => document.removeEventListener("keydown", onKeydown));
 .dialog-header,
 .dialog-footer {
   display: flex;
+  flex-shrink: 0;
   align-items: center;
   justify-content: space-between;
   gap: var(--space-3);
@@ -140,11 +143,13 @@ onBeforeUnmount(() => document.removeEventListener("keydown", onKeydown));
 }
 
 .dialog-content {
+  min-height: 0;
   overflow: auto;
   padding: var(--space-4);
 }
 
 .close-button {
+  flex-shrink: 0;
   width: var(--control-height-small);
   height: var(--control-height-small);
   border-radius: var(--radius-small);

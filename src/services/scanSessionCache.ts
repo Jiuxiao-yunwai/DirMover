@@ -6,6 +6,7 @@ import type {
 
 export type CachedScanState = {
   page: ScanPage;
+  search?: string;
   sortField: SortField;
   sortDirection: SortDirection;
 };

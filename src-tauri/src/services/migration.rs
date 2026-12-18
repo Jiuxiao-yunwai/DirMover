@@ -51,7 +51,7 @@ use std::{
 use uuid::Uuid;
 
 const RESERVED_FREE_SPACE: u64 = 64 * 1024 * 1024;
-const MIGRATION_MARKER_FILE_NAME: &str = ".dirmover-migration.json";
+pub(super) const MIGRATION_MARKER_FILE_NAME: &str = ".dirmover-migration.json";
 #[derive(Clone, Debug)]
 pub struct MigrationOutcome {
     pub summary: String,
@@ -145,6 +145,23 @@ pub fn check_batch_capacity(
     Ok(())
 }
 
+fn directory_error(action: &str, path: &Path, error: AppError) -> AppError {
+    let AppError::Io(io) = error else {
+        return error;
+    };
+    let advice = match io.raw_os_error() {
+        Some(5) => {
+            "请退出可能正在使用该目录的程序，检查目录和父目录的修改权限，以及安全软件的拦截记录。"
+        }
+        Some(32 | 33) => "文件或目录正在使用中。请关闭相关程序后重试。",
+        Some(112) => "请检查该分区的剩余空间。",
+        Some(183 | 80) => "同名项目已存在，请检查路径和迁移记录后再重试。",
+        _ => "请检查路径和目录权限，更多信息可在迁移记录中查看诊断日志。",
+    };
+    let message = format!("{action}失败。{io}\n涉及路径：{}\n{advice}", path.display());
+    AppError::Io(std::io::Error::new(io.kind(), message))
+}
+
 fn move_directory_inner(
     storage: &Storage,
     source: &Path,
@@ -193,7 +210,10 @@ fn move_directory_inner(
         destination: destination.to_string_lossy().into_owned(),
         backup_path: None,
         created_at_utc: Utc::now(),
-        source_identity: Some(read_directory_identity(&source)?),
+        source_identity: Some(
+            read_directory_identity(&source)
+                .map_err(|e| directory_error("读取原目录标识", &source, e))?,
+        ),
         destination_file_id: None,
         destination_volume_serial: None,
         final_sync_attempts: None,
@@ -206,11 +226,15 @@ fn move_directory_inner(
         // Phase 2: Initial Copy
         let phase_start = Instant::now();
         if let Some(parent) = destination.parent() {
-            fs::create_dir_all(parent)?;
+            fs::create_dir_all(parent)
+                .map_err(|e| directory_error("创建目标父目录", parent, e.into()))?;
         }
-        fs::create_dir(&destination)?;
-        write_marker_file(&destination, record.id, &source, &destination)?;
-        let (file_id, volume_serial) = read_directory_identity(&destination)?;
+        fs::create_dir(&destination)
+            .map_err(|e| directory_error("创建目标目录", &destination, e.into()))?;
+        write_marker_file(&destination, record.id, &source, &destination)
+            .map_err(|e| directory_error("写入迁移标记", &destination, e))?;
+        let (file_id, volume_serial) = read_directory_identity(&destination)
+            .map_err(|e| directory_error("读取目标目录标识", &destination, e))?;
         record.destination_file_id = Some(file_id);
         record.destination_volume_serial = Some(volume_serial);
         storage.update_move(&record)?;
@@ -236,7 +260,8 @@ fn move_directory_inner(
         storage.update_move(&record)?;
 
         progress_update(progress, "cutover", "正在切换原目录…");
-        fs::rename(&source, &backup)?;
+        fs::rename(&source, &backup)
+            .map_err(|e| directory_error("切换原目录时重命名为临时备份", &source, e.into()))?;
         record.stage = SOURCE_RENAMED.to_string();
         storage.update_move(&record)?;
         let cutover_ms = phase_start.elapsed().as_millis();
@@ -274,7 +299,8 @@ fn move_directory_inner(
         record.final_sync_attempts = Some(sync_attempts);
         // `/MIR` removes the destination-only marker. Recreate it only after the
         // trees have converged, then verify both the marker and NTFS identity.
-        write_marker_file(&destination, record.id, &source, &destination)?;
+        write_marker_file(&destination, record.id, &source, &destination)
+            .map_err(|e| directory_error("同步后重建迁移标记", &destination, e))?;
         verify_destination_identity(&destination, record.id, file_id, volume_serial)?;
         let final_sync_ms = phase_start.elapsed().as_millis();
 
@@ -283,7 +309,8 @@ fn move_directory_inner(
         record.stage = JUNCTION_PLANNED.to_string();
         storage.update_move(&record)?;
         progress_update(progress, "junction", "正在创建并验证目录联接…");
-        platform::create_junction(&source, &destination)?;
+        platform::create_junction(&source, &destination)
+            .map_err(|e| directory_error("创建目录联接", &source, e))?;
         if !points_to(&source, &destination) {
             let _ = platform::remove_junction(&source);
             return Err(AppError::Task(
@@ -343,7 +370,19 @@ fn move_directory_inner(
     match result {
         Ok(outcome) => Ok(outcome),
         Err(error) => {
-            rollback_failed_move(storage, &mut record, &source, &destination, &backup)?;
+            if let Err(rollback) =
+                rollback_failed_move(storage, &mut record, &source, &destination, &backup)
+            {
+                return Err(AppError::Task(format!(
+                    "{error}\n自动回滚未完成：{rollback}\n请先到迁移记录中重新检查，保留现有目录和备份。"
+                )));
+            }
+            if record.stage == RESTORE_CLEANUP_PENDING && !matches!(error, AppError::Cancelled) {
+                return Err(AppError::Task(format!(
+                    "{error}\n原目录已保留，目标副本待清理：{}。请在迁移记录中处理。",
+                    destination.display()
+                )));
+            }
             Err(error)
         }
     }
@@ -453,7 +492,8 @@ fn restore_directory_inner(
         cancellation.begin_commit()?;
         progress_update(progress, "switch", "正在停止新位置写入…");
         verify_recorded_destination_identity(&destination, &record, true)?;
-        platform::remove_junction(&source)?;
+        platform::remove_junction(&source)
+            .map_err(|e| directory_error("还原时移除目录联接", &source, e))?;
 
         let cutover_result = (|| -> AppResult<()> {
             progress_update(progress, "sync", "正在最终同步还原副本…");
@@ -478,7 +518,9 @@ fn restore_directory_inner(
                     if copied_marker.exists() {
                         fs::remove_file(copied_marker)?;
                     }
-                    fs::rename(&staging, &source)?;
+                    fs::rename(&staging, &source).map_err(|e| {
+                        directory_error("将还原暂存目录切换回原位置", &source, e.into())
+                    })?;
                     return Ok(());
                 }
                 if attempt < MAX_FINAL_SYNC_ATTEMPTS {
@@ -804,7 +846,7 @@ fn recovery_available(record: &MoveRecord) -> bool {
             .is_some_and(|path| Path::new(path).exists())
 }
 
-fn validate_move(storage: &Storage, source: &Path, destination: &Path) -> AppResult<()> {
+pub(crate) fn validate_move(storage: &Storage, source: &Path, destination: &Path) -> AppResult<()> {
     if !cfg!(windows) {
         return Err(AppError::Platform(
             "目录联接迁移目前仅支持 Windows。".to_string(),
@@ -1295,6 +1337,20 @@ mod tests {
     #[test]
     fn formats_sizes_for_user_messages() {
         assert_eq!(format_bytes(1024), "1.00 KB");
+    }
+
+    #[test]
+    fn denied_rename_reports_step_path_and_windows_code() {
+        let error = super::directory_error(
+            "重命名",
+            Path::new(r"C:\data\pcsuite"),
+            std::io::Error::from_raw_os_error(5).into(),
+        );
+        let message = error.to_string();
+        assert_eq!(error.code(), "io_error");
+        for part in ["重命名", r"C:\data\pcsuite", "os error 5", "修改权限"] {
+            assert!(message.contains(part));
+        }
     }
 
     #[test]

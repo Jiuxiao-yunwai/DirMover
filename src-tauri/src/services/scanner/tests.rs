@@ -38,6 +38,75 @@ impl Drop for TestTree {
 }
 
 #[test]
+fn migrated_targets_use_small_walk_and_preserve_totals_on_volume_fallback() {
+    let tree = TestTree::new();
+    let mut roots = Vec::new();
+    for i in 1..=4 {
+        let root = tree.0.join(i.to_string());
+        fs::create_dir_all(root.join("nested")).unwrap();
+        fs::write(root.join(migration::MIGRATION_MARKER_FILE_NAME), b"marker").unwrap();
+        fs::write(root.join("nested/data"), vec![1; i]).unwrap();
+        roots.push(root);
+    }
+    let paths = roots.iter().map(|path| path.as_path()).collect::<Vec<_>>();
+    let phases = Mutex::new(Vec::new());
+    let report = |update: ScanProgress| phases.lock().unwrap().push(update.phase);
+    let flag = CancellationFlag::new();
+    let small = measure_targets(&paths[..1], &flag, &report).unwrap();
+    assert_eq!((small[0].bytes, small[0].files), (1, 1));
+    // TestTree uses verbatim paths, which the raw drive reader rejects.
+    let batch = measure_targets(&paths, &flag, &report).unwrap();
+    assert_eq!(
+        phases
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|phase| *phase == "fallback")
+            .count(),
+        1
+    );
+    for (i, row) in batch.iter().enumerate() {
+        assert_eq!(
+            (row.bytes, row.files, row.allocated_bytes),
+            (i as u64 + 1, 1, 0)
+        );
+    }
+    flag.cancel();
+    assert!(matches!(
+        measure_targets(&paths, &flag, &report),
+        Err(AppError::Cancelled)
+    ));
+}
+
+#[test]
+fn migrated_payload_counts_only_toward_logical_size_at_source() {
+    let tree = TestTree::new();
+    let root = tree.0.join("root");
+    let destination = tree.0.join("target");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&destination).unwrap();
+    fs::write(destination.join("data"), [1_u8; 4097]).unwrap();
+    fs::write(
+        destination.join(migration::MIGRATION_MARKER_FILE_NAME),
+        b"marker",
+    )
+    .unwrap();
+    let source = root.join("moved");
+    junction::create(&destination, &source).unwrap();
+    let record: MoveRecord = serde_json::from_value(serde_json::json!({
+        "Id": Uuid::new_v4(), "Source": source, "Destination": junction::get_target(&source).unwrap(),
+        "CreatedAtUtc": Utc::now(), "Stage": "Active"
+    })).unwrap();
+    let snapshot = scan_children(&root, &[record], &CancellationFlag::new(), &|_| {}).unwrap();
+    junction::delete(&source).unwrap();
+    assert_eq!(snapshot.total_bytes(), 4097);
+    assert_eq!(snapshot.total_allocated_bytes(), 0);
+    assert_eq!(snapshot.total_files(), 1);
+    assert!(snapshot.folders[0].is_link);
+    assert_eq!(snapshot.folders[0].note, "已迁移");
+}
+
+#[test]
 fn migration_preflight_counts_nested_files_and_skips_junction_targets() {
     let tree = TestTree::new();
     let source = tree.0.join("source");
@@ -45,6 +114,7 @@ fn migration_preflight_counts_nested_files_and_skips_junction_targets() {
     fs::write(source.join("文件.bin"), b"1234567").unwrap();
     fs::write(source.join("nested").join("data.bin"), b"123").unwrap();
     fs::write(source.join("empty-file"), []).unwrap();
+    assert_eq!(estimate_space(&source, 4096).unwrap().1, 8192);
     let outside = tree.0.join("outside");
     fs::create_dir(&outside).unwrap();
     fs::write(outside.join("excluded.bin"), [1_u8; 1024]).unwrap();
@@ -428,7 +498,9 @@ fn scan_children_by_enumeration_baseline(
 }
 
 fn measure(root: &Path, cancellation: &CancellationFlag) -> FolderStats {
-    measure_with(root, cancellation, |entry| measure_entry(&entry.path()))
+    measure_with(root, cancellation, None, |entry| {
+        measure_entry(&entry.path())
+    })
 }
 
 fn measure_direct_files(root: &Path, cancellation: &CancellationFlag) -> FolderStats {
@@ -515,6 +587,7 @@ fn scan_top_folder(
             is_link: true,
             link_target: (link.target != "无法解析").then_some(link.target),
             note: "兼容扫描：目录链接".to_string(),
+            change_bytes: None,
             measured: true,
         };
     }
@@ -535,6 +608,7 @@ fn scan_top_folder(
         } else {
             format!("兼容扫描：{} 项无法读取", stats.errors)
         },
+        change_bytes: None,
         measured: true,
     }
 }

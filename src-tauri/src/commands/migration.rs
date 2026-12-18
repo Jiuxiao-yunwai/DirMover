@@ -16,6 +16,39 @@ use std::{
 use tauri::{State, ipc::Channel};
 use uuid::Uuid;
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpaceEstimate {
+    source: crate::models::DriveInfo,
+    target: crate::models::DriveInfo,
+    released_bytes: u64,
+    required_bytes: u64,
+}
+
+#[tauri::command]
+pub async fn estimate_migration(
+    request: MigrationRequest,
+    state: State<'_, AppState>,
+) -> AppResult<SpaceEstimate> {
+    let storage = state.storage().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let source = Path::new(&request.source);
+        let target = Path::new(&request.destination);
+        migration::validate_move(&storage, source, target)?;
+        let unit = crate::platform::allocation_unit(target)?;
+        let (released_bytes, required_bytes) =
+            crate::services::scanner::estimate_space(source, unit)?;
+        Ok(SpaceEstimate {
+            source: crate::platform::drive_info(source)?,
+            target: crate::platform::drive_info(target)?,
+            released_bytes,
+            required_bytes,
+        })
+    })
+    .await
+    .map_err(|error| AppError::Task(format!("空间估算异常结束：{error}")))?
+}
+
 #[tauri::command]
 pub async fn measure_move(record_id: Uuid, state: State<'_, AppState>) -> AppResult<u64> {
     let state = state.inner().clone();

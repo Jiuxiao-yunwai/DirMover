@@ -21,10 +21,12 @@ const compareByField = (left: FolderRow, right: FolderRow, field: SortField): nu
       return left.bytes - right.bytes;
     case "allocatedBytes":
       return left.allocatedBytes - right.allocatedBytes;
+    case "changeBytes":
+      return (left.changeBytes ?? 0) - (right.changeBytes ?? 0);
     case "fileCount":
       return left.fileCount - right.fileCount;
     case "status":
-      return statusRank(left) - statusRank(right);
+      return statusRank(left) - statusRank(right) || left.note.localeCompare(right.note);
   }
 };
 

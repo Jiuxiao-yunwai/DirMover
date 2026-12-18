@@ -221,6 +221,7 @@ fn read_root(root: &Path, cancellation: &CancellationFlag) -> AppResult<RootEntr
                         "兼容扫描"
                     }
                     .to_string(),
+                    change_bytes: None,
                     measured: true,
                 });
             }

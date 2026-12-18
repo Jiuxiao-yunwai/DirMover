@@ -70,8 +70,8 @@ describe("FolderTable multi-selection", () => {
     });
 
     const handles = wrapper.findAll(".resize-handle");
-    expect(handles).toHaveLength(5);
-    const headerWidths = [42, 420, 140, 120, 160];
+    expect(handles).toHaveLength(7);
+    const headerWidths = [42, 420, 140, 140, 140, 120, 160];
     wrapper.findAll("thead th").forEach((header, index) => {
       header.element.getBoundingClientRect = () => ({
         width: headerWidths[index],
@@ -82,7 +82,24 @@ describe("FolderTable multi-selection", () => {
     const folderPercentage = Number.parseFloat(
       wrapper.findAll<HTMLTableColElement>("col")[1].element.style.width,
     );
-    expect(folderPercentage).toBeCloseTo((432 / 882) * 100);
+    expect(folderPercentage).toBeCloseTo((432 / 1162) * 100);
     expect(wrapper.find("table").attributes("style")).toBeUndefined();
+  });
+
+  it("shows and sorts logical and local allocated sizes independently", async () => {
+    const wrapper = shallowMount(FolderTable, {
+      props: {
+        rows: [{ ...row("Moved"), isLink: true, note: "已迁移", allocatedBytes: 0, changeBytes: -128 }],
+        selectedPaths: [], sortField: "bytes", sortDirection: "descending", totalAllocatedBytes: 0,
+      },
+    });
+    const headers = wrapper.findAll("th");
+    expect(headers.slice(2, 4).map((header) => header.text())).toEqual(["逻辑占用", "实际占用"]);
+    expect(wrapper.findAll("td").slice(2, 4).map((cell) => cell.text())).toEqual(["100 B", "0 B"]);
+    expect(wrapper.findAll("td")[4].text()).toBe("−128 B");
+    expect(wrapper.get(".status").text()).toBe("已迁移");
+    await headers[2].get("button").trigger("click");
+    await headers[3].get("button").trigger("click");
+    expect(wrapper.emitted("sort")).toEqual([["bytes"], ["allocatedBytes"]]);
   });
 });

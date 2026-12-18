@@ -123,26 +123,32 @@ impl FileNode {
     }
 }
 
-pub fn scan_mft_children(
+struct VolumeIndex {
+    directories: HashMap<i64, DirectoryNode>,
+    files_by_parent: HashMap<i64, ParentAggregate>,
+    links: Vec<(PathBuf, bool)>,
+}
+
+fn read_volume_index(
     root: &Path,
+    link_root: Option<i64>,
+    excluded_markers: &[(i64, i64)],
     cancellation: &CancellationFlag,
     progress: &(dyn Fn(ScanProgress) + Send + Sync),
-) -> AppResult<MftScan> {
+) -> AppResult<VolumeIndex> {
     progress(ScanProgress {
         percentage: None,
         phase: "mft-open".to_string(),
         message: "正在打开 NTFS 卷…".to_string(),
     });
-    let root = absolute_lexical(root)?;
-    let root_drive = drive_root(&root)?;
-    let drive = crate::platform::drive_info(&root)?;
+    let root_drive = drive_root(root)?;
+    let drive = crate::platform::drive_info(root)?;
     if !drive.ready || !drive.file_system.eq_ignore_ascii_case("NTFS") {
         return Err(AppError::Platform(
             "MFT 扫描仅支持本地 NTFS 分区。".to_string(),
         ));
     }
 
-    let root_id = file_id(&root)?;
     let volume_path = format!(r"\\.\{}", root_drive.trim_end_matches('\\'));
     let volume = OpenOptions::new()
         .read(true)
@@ -184,7 +190,7 @@ pub fn scan_mft_children(
                 return;
             }
             if record.is_reparse
-                && record.parent_id == root_id
+                && Some(record.parent_id) == link_root
                 && let Some(name) = record.name
             {
                 links.push((root.join(name), false));
@@ -219,8 +225,21 @@ pub fn scan_mft_children(
         }
     }
 
+    // Exclude only the recorded marker in its own directory, never another
+    // file with the same name deeper in a migrated tree.
+    for &(parent, id) in excluded_markers {
+        if files
+            .remove(&id)
+            .is_none_or(|file| file.parent_id != parent)
+        {
+            return Err(invalid_mft("迁移标记与目录记录不一致。"));
+        }
+    }
     let mut files_by_parent = HashMap::<i64, ParentAggregate>::default();
-    for file in files.into_values() {
+    for (index, file) in files.into_values().enumerate() {
+        if index % 8192 == 0 {
+            cancellation.check()?;
+        }
         let aggregate = files_by_parent.entry(file.parent_id).or_default();
         aggregate.logical_bytes = aggregate.logical_bytes.saturating_add(file.logical_bytes);
         aggregate.allocated_bytes = aggregate
@@ -229,6 +248,103 @@ pub fn scan_mft_children(
         aggregate.files = aggregate.files.saturating_add(1);
     }
 
+    Ok(VolumeIndex {
+        directories,
+        files_by_parent,
+        links,
+    })
+}
+
+/// All roots belong to one volume. The index is discarded after this batch.
+pub fn scan_mft_targets(
+    roots: &[&Path],
+    marker: &str,
+    cancellation: &CancellationFlag,
+    progress: &(dyn Fn(ScanProgress) + Send + Sync),
+) -> AppResult<Vec<(u64, u64)>> {
+    let Some(first) = roots.first() else {
+        return Ok(Vec::new());
+    };
+    let volume = drive_root(first)?;
+    let serial = file_identity(Path::new(&volume))?.0;
+    let mut targets = Vec::with_capacity(roots.len());
+    let mut markers = Vec::new();
+    for root in roots {
+        cancellation.check()?;
+        let (actual_serial, id) = file_identity(root)?;
+        if actual_serial != serial || drive_root(root)? != volume {
+            return Err(invalid_mft("迁移目标与扫描卷不一致。"));
+        }
+        let marker_path = root.join(marker);
+        match std::fs::symlink_metadata(&marker_path) {
+            Ok(meta) if meta.is_file() && !super::links::is_reparse_point(&marker_path)? => {
+                markers.push((id, file_identity(&marker_path)?.1))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return Err(invalid_mft("无法核对迁移标记。")),
+        };
+        targets.push(id);
+    }
+    let index = read_volume_index(first, None, &markers, cancellation, progress)?;
+    target_totals(&index, &targets, cancellation)
+}
+
+fn target_totals(
+    index: &VolumeIndex,
+    targets: &[i64],
+    cancellation: &CancellationFlag,
+) -> AppResult<Vec<(u64, u64)>> {
+    let mut children = HashMap::<i64, Vec<i64>>::default();
+    for (i, (&id, node)) in index.directories.iter().enumerate() {
+        if i % 4096 == 0 {
+            cancellation.check()?;
+        }
+        if !node.is_reparse && id != node.parent_id {
+            children.entry(node.parent_id).or_default().push(id);
+        }
+    }
+    let mut results = Vec::with_capacity(targets.len());
+    for &root in targets {
+        if index
+            .directories
+            .get(&root)
+            .is_none_or(|node| node.is_reparse)
+        {
+            return Err(invalid_mft("未找到有效的迁移目录记录。"));
+        }
+        let mut pending = vec![root];
+        let mut files = 0_u64;
+        let mut bytes = 0_u64;
+        while let Some(id) = pending.pop() {
+            cancellation.check()?;
+            if let Some(stats) = index.files_by_parent.get(&id) {
+                files = files.saturating_add(stats.files);
+                bytes = bytes.saturating_add(stats.logical_bytes);
+            }
+            if let Some(descendants) = children.get(&id) {
+                if descendants.contains(&root) {
+                    return Err(invalid_mft("目录记录形成循环。"));
+                }
+                pending.extend(descendants);
+            }
+        }
+        results.push((bytes, files));
+    }
+    Ok(results)
+}
+
+pub fn scan_mft_children(
+    root: &Path,
+    cancellation: &CancellationFlag,
+    progress: &(dyn Fn(ScanProgress) + Send + Sync),
+) -> AppResult<MftScan> {
+    let root = absolute_lexical(root)?;
+    let root_id = file_identity(&root)?.1;
+    let VolumeIndex {
+        directories,
+        files_by_parent,
+        mut links,
+    } = read_volume_index(&root, Some(root_id), &[], cancellation, progress)?;
     let mut top_by_directory = HashMap::default();
     top_by_directory.insert(root_id, 0_i64);
     let mut aggregates = HashMap::default();
@@ -535,8 +651,15 @@ fn parse_record(record: &[u8]) -> Option<ParsedRecord> {
             }
         } else if attribute_type == ATTRIBUTE_DATA && attribute_name_length == 0 {
             if non_resident && length >= 64 {
+                // Compressed and sparse streams store physical allocation after initialized size.
+                let flags = read_u16(record, offset + 12).ok()?;
+                let size_offset = if flags & 0x8001 != 0 && length >= 72 {
+                    64
+                } else {
+                    40
+                };
                 allocated_bytes = allocated_bytes
-                    .max(u64::try_from(read_i64(record, offset + 40).ok()?.max(0)).ok()?);
+                    .max(u64::try_from(read_i64(record, offset + size_offset).ok()?.max(0)).ok()?);
                 logical_bytes = logical_bytes
                     .max(u64::try_from(read_i64(record, offset + 48).ok()?.max(0)).ok()?);
             } else if !non_resident && length >= 24 {
@@ -674,7 +797,7 @@ fn ntfs_volume_data(volume: &File) -> AppResult<NtfsVolumeData> {
     Ok(data)
 }
 
-fn file_id(path: &Path) -> AppResult<i64> {
+fn file_identity(path: &Path) -> AppResult<(u32, i64)> {
     let file = OpenOptions::new()
         .read(true)
         .share_mode(SHARE_ALL)
@@ -685,10 +808,11 @@ fn file_id(path: &Path) -> AppResult<i64> {
     unsafe {
         GetFileInformationByHandle(handle, &raw mut information).map_err(windows_error)?;
     }
-    Ok(
+    Ok((
+        information.dwVolumeSerialNumber,
         (((i64::from(information.nFileIndexHigh)) << 32) | i64::from(information.nFileIndexLow))
             & RECORD_NUMBER_MASK,
-    )
+    ))
 }
 
 fn validate_volume_data(data: &NtfsVolumeData) -> AppResult<()> {
@@ -804,6 +928,55 @@ mod tests {
     use super::{DataRun, FileNode, decode_runs, parse_record};
 
     #[test]
+    fn batch_totals_isolate_siblings_and_stop_at_junctions() {
+        use super::{CancellationFlag, DirectoryNode, ParentAggregate, VolumeIndex, target_totals};
+        let mut index = VolumeIndex {
+            directories: Default::default(),
+            files_by_parent: Default::default(),
+            links: vec![],
+        };
+        for (id, parent, is_reparse, bytes) in [
+            (10, 5, false, 20),
+            (11, 10, false, 30),
+            (12, 11, true, 1000),
+            (13, 12, false, 2000),
+            (20, 5, false, 7),
+            (30, 5, false, 0),
+        ] {
+            index.directories.insert(
+                id,
+                DirectoryNode {
+                    name: id.to_string(),
+                    parent_id: parent,
+                    is_reparse,
+                },
+            );
+            if bytes > 0 {
+                index.files_by_parent.insert(
+                    id,
+                    ParentAggregate {
+                        logical_bytes: bytes,
+                        allocated_bytes: 4096,
+                        files: 1,
+                    },
+                );
+            }
+        }
+        let flag = CancellationFlag::new();
+        assert_eq!(
+            target_totals(&index, &[20, 10, 30], &flag).unwrap(),
+            [(7, 1), (50, 2), (0, 0)]
+        );
+        assert!(target_totals(&index, &[99], &flag).is_err());
+        assert!(target_totals(&index, &[12], &flag).is_err());
+        flag.cancel();
+        assert!(matches!(
+            target_totals(&index, &[10], &flag),
+            Err(super::AppError::Cancelled)
+        ));
+    }
+
+    #[test]
     fn decodes_relative_ntfs_data_runs() {
         let runs = decode_runs(&[0x11, 0x03, 0x05, 0x11, 0x02, 0xFE, 0x00], 0)
             .expect("data runs should decode");
@@ -903,6 +1076,18 @@ mod tests {
         assert_eq!(parsed.base_id, 77);
         assert_eq!(parsed.logical_bytes, 15000);
         assert_eq!(parsed.allocated_bytes, 16384);
+
+        record[data + 4..data + 8].copy_from_slice(&80_u32.to_le_bytes());
+        record[data + 64..data + 72].copy_from_slice(&4096_i64.to_le_bytes());
+        record[data + 80..data + 84].copy_from_slice(&u32::MAX.to_le_bytes());
+        for flags in [1_u16, 0x8000] {
+            record[data + 12..data + 14].copy_from_slice(&flags.to_le_bytes());
+            let parsed = parse_record(&record).unwrap();
+            assert_eq!(
+                (parsed.logical_bytes, parsed.allocated_bytes),
+                (15000, 4096)
+            );
+        }
     }
 
     #[test]

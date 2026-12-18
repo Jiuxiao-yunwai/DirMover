@@ -8,7 +8,7 @@ pub use windows::{
     allocated_size, allocation_unit, create_junction, drive_info, fixed_ntfs_drives,
     is_administrator, is_reparse_point, is_reparse_point_from_attributes, link_target, mark_hidden,
     open_in_file_manager, physical_disk_location, relaunch_elevated, remove_junction, replace_file,
-    scan_mft_children,
+    scan_mft_children, scan_mft_targets,
 };
 
 #[cfg(not(windows))]

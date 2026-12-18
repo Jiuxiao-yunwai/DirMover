@@ -10,6 +10,7 @@ import type {
   MoveRow,
   ScanPage,
   ScanQuery,
+  SpaceEstimate,
   TaskDescriptor,
   TaskEvent,
 } from "@/types/domain";
@@ -54,6 +55,10 @@ export const api = {
     customRoot: string | null,
   ): Promise<MigrationPlan> {
     return invokeCommand("plan_migration", { source, customRoot });
+  },
+
+  estimateMigration(request: MigrationRequest): Promise<SpaceEstimate> {
+    return invokeCommand("estimate_migration", { request });
   },
 
   startMigration(

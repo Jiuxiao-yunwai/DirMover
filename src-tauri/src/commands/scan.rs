@@ -1,7 +1,8 @@
 use crate::{
     error::{AppError, AppResult},
     models::{
-        FolderRow, LinkRow, ScanPage, ScanProgress, ScanQuery, TaskDescriptor, TaskEvent, TaskKind,
+        FolderRow, FolderUsagePoint, LinkRow, ScanPage, ScanProgress, ScanQuery, TaskDescriptor,
+        TaskEvent, TaskKind,
     },
     services::scanner,
     state::AppState,
@@ -135,6 +136,17 @@ pub async fn query_scan_result(
     tauri::async_runtime::spawn_blocking(move || snapshot.page(query))
         .await
         .map_err(|error| AppError::Task(format!("扫描结果查询异常结束：{error}")))?
+}
+
+#[tauri::command]
+pub async fn folder_usage_history(
+    path: String,
+    state: State<'_, AppState>,
+) -> AppResult<Vec<FolderUsagePoint>> {
+    let storage = state.storage().clone();
+    tauri::async_runtime::spawn_blocking(move || storage.folder_usage_history(Path::new(&path)))
+        .await
+        .map_err(|error| AppError::Task(format!("读取占用曲线失败：{error}")))?
 }
 
 #[tauri::command]

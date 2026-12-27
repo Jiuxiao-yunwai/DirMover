@@ -8,8 +8,8 @@ pub mod task;
 
 pub use migration::{MigrationRequest, MoveRecord, MoveRow};
 pub use scan::{
-    FolderRow, LinkRecord, LinkRow, ScanPage, ScanProgress, ScanQuery, ScanSnapshot, SortDirection,
-    SortField,
+    FolderRow, FolderUsagePoint, LinkRecord, LinkRow, ScanPage, ScanProgress, ScanQuery,
+    ScanSnapshot, SortDirection, SortField,
 };
 pub use settings::{
     AppSettings, AppSettingsDto, ManagedCategory, ManagedCategoryRow, MigrationPlan,

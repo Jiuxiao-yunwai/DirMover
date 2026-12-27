@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, shallowRef, watch } from "vue";
+import { computed, ref, shallowRef, watch } from "vue";
 import BaseButton from "@/components/base/BaseButton.vue";
 import LinkTable from "@/components/business/LinkTable.vue";
 import { api } from "@/services/api";
@@ -18,6 +18,7 @@ const emit = defineEmits<{
 const rows = shallowRef<LinkRow[]>(props.bootstrap.links);
 const selected = ref<LinkRow | null>(null);
 const busy = ref(false);
+const invalid = computed(() => rows.value.filter(row => row.state !== "有效").length);
 
 watch(
   () => props.bootstrap.links,
@@ -62,14 +63,17 @@ const copyLink = async (row: LinkRow): Promise<void> => {
   <section class="view">
     <header class="page-header">
       <h1>链接检测</h1>
-      <span>{{ rows.length }} 条记录</span>
-    </header>
-    <div class="toolbar">
-      <BaseButton variant="primary" :loading="busy" @click="detect">
+      <BaseButton icon="scan" variant="primary" :loading="busy" @click="detect">
         选择目录并检测
       </BaseButton>
-    </div>
-    <section class="content-panel">
+    </header>
+    <section class="content-panel panel">
+      <header>
+        <strong>链接记录</strong>
+        <span class="badge">{{ rows.length }} 条</span>
+        <span v-if="invalid" class="badge bad">{{ invalid }} 条异常</span>
+        <span class="hint">仅检测所选目录的直接子项</span>
+      </header>
       <LinkTable
         :rows="rows"
         :selected-path="selected?.path ?? null"
@@ -85,42 +89,19 @@ const copyLink = async (row: LinkRow): Promise<void> => {
 .view {
   display: grid;
   height: 100%;
-  min-height: 0;
-  grid-template-rows: auto auto minmax(0, 1fr);
-  gap: var(--space-3);
-  padding: var(--space-4) var(--space-5);
+  grid-template-rows: auto minmax(0, 1fr);
+  gap: var(--space-4);
+  padding: 18px var(--space-5) var(--space-4);
 }
-
-.page-header {
+.content-panel { display: grid; grid-template-rows: auto minmax(0, 1fr); }
+.content-panel header {
   display: flex;
+  gap: 10px;
   align-items: center;
-  justify-content: space-between;
-  min-height: 52px;
+  height: 53px;
+  padding: 0 16px;
+  border-bottom: 1px solid var(--border-subtle);
+  font-size: var(--font-size-heading);
 }
-
-h1 {
-  font-size: var(--font-size-title);
-  font-weight: 650;
-}
-
-.page-header p,
-.page-header > span,
-.toolbar span {
-  color: var(--text-secondary);
-  font-size: var(--font-size-small);
-}
-
-.toolbar {
-  display: flex;
-  align-items: center;
-  gap: var(--space-3);
-}
-
-.content-panel {
-  min-height: 0;
-  overflow: hidden;
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-medium);
-  background: var(--surface-primary);
-}
+.hint { margin-left: auto; color: var(--text-secondary); font-size: 12px; }
 </style>

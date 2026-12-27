@@ -20,6 +20,13 @@ pub struct FolderRow {
     pub measured: bool,
 }
 
+#[derive(Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct FolderUsagePoint {
+    pub created_at_utc: DateTime<Utc>,
+    pub allocated_bytes: u64,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "PascalCase")]
 pub struct LinkRecord {
@@ -79,6 +86,7 @@ pub struct ScanSnapshot {
     pub root_bytes: u64,
     pub root_allocated_bytes: u64,
     pub root_files: u64,
+    pub root_errors: u64,
     pub engine: String,
     pub created_at_utc: DateTime<Utc>,
 }
@@ -207,6 +215,7 @@ mod tests {
             links: Vec::new(),
             root_bytes: 50,
             root_allocated_bytes: 64,
+            root_errors: 0,
             root_files: 1,
             engine: "test".to_string(),
             created_at_utc: Utc::now(),

@@ -650,10 +650,13 @@ fn parse_record(record: &[u8]) -> Option<ParsedRecord> {
                 }
             }
         } else if attribute_type == ATTRIBUTE_DATA && attribute_name_length == 0 {
-            if non_resident && length >= 64 {
-                // Compressed and sparse streams store physical allocation after initialized size.
+            // Only the first extent (LowestVcn == 0) carries stream sizes. It
+            // may itself be in an extension record. Later extents can start
+            // their mapping pairs at +64 even for compressed/sparse streams.
+            if non_resident && length >= 64 && read_i64(record, offset + 16).ok()? == 0 {
                 let flags = read_u16(record, offset + 12).ok()?;
-                let size_offset = if flags & 0x8001 != 0 && length >= 72 {
+                let runs_offset = usize::from(read_u16(record, offset + 32).ok()?);
+                let size_offset = if flags & 0x8001 != 0 && (72..=length).contains(&runs_offset) {
                     64
                 } else {
                     40
@@ -671,7 +674,7 @@ fn parse_record(record: &[u8]) -> Option<ParsedRecord> {
         offset += length;
     }
 
-    if logical_bytes == 0 && allocated_bytes == 0 {
+    if base_id == 0 && logical_bytes == 0 && allocated_bytes == 0 {
         logical_bytes = file_name_logical_bytes;
         allocated_bytes = file_name_allocated_bytes;
     }
@@ -1078,6 +1081,7 @@ mod tests {
         assert_eq!(parsed.allocated_bytes, 16384);
 
         record[data + 4..data + 8].copy_from_slice(&80_u32.to_le_bytes());
+        record[data + 32..data + 34].copy_from_slice(&72_u16.to_le_bytes());
         record[data + 64..data + 72].copy_from_slice(&4096_i64.to_le_bytes());
         record[data + 80..data + 84].copy_from_slice(&u32::MAX.to_le_bytes());
         for flags in [1_u16, 0x8000] {
@@ -1087,6 +1091,43 @@ mod tests {
                 (parsed.logical_bytes, parsed.allocated_bytes),
                 (15000, 4096)
             );
+        }
+
+        // Attribute length alone doesn't guarantee room before the run list.
+        record[data + 32..data + 34].copy_from_slice(&64_u16.to_le_bytes());
+        let parsed = parse_record(&record).unwrap();
+        assert_eq!(
+            (parsed.logical_bytes, parsed.allocated_bytes),
+            (15000, 16384)
+        );
+    }
+
+    #[test]
+    fn continuation_extents_never_supply_file_sizes() {
+        let mut record = vec![0_u8; 160];
+        record[..4].copy_from_slice(b"FILE");
+        record[20..22].copy_from_slice(&48_u16.to_le_bytes());
+        record[22..24].copy_from_slice(&1_u16.to_le_bytes());
+        record[32..40].copy_from_slice(&77_i64.to_le_bytes());
+        let data = &mut record[48..];
+        data[..4].copy_from_slice(&0x80_u32.to_le_bytes());
+        data[4..8].copy_from_slice(&80_u32.to_le_bytes());
+        data[8] = 1;
+        data[16..24].copy_from_slice(&573_904_i64.to_le_bytes());
+        data[24..32].copy_from_slice(&574_046_i64.to_le_bytes());
+        data[32..34].copy_from_slice(&64_u16.to_le_bytes());
+        // Even nonzero values at +40 and +48 are invalid on a continuation.
+        data[40..48].copy_from_slice(&16384_i64.to_le_bytes());
+        data[48..56].copy_from_slice(&15000_i64.to_le_bytes());
+        // The run list starts at +64. Its first eight bytes look like 8,331,521 TiB.
+        data[64..75].copy_from_slice(&[
+            0x41, 0x10, 0x7c, 0xff, 0xec, 0x00, 0x21, 0x7f, 0xd0, 0xfe, 0x00,
+        ]);
+        data[80..84].copy_from_slice(&u32::MAX.to_le_bytes());
+        for flags in [1_u16, 0x8000, 0] {
+            record[48 + 12..48 + 14].copy_from_slice(&flags.to_le_bytes());
+            let parsed = parse_record(&record).unwrap();
+            assert_eq!((parsed.logical_bytes, parsed.allocated_bytes), (0, 0));
         }
     }
 

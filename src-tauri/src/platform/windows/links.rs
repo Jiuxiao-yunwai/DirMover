@@ -23,10 +23,8 @@ pub fn link_target(path: &Path) -> AppResult<Option<PathBuf>> {
         return Ok(None);
     }
 
-    if junction::exists(path)? {
-        return junction::get_target(path)
-            .map(Some)
-            .map_err(|error| AppError::Io(std::io::Error::other(error)));
+    if let Ok(target) = junction::get_target(path) {
+        return Ok(Some(target));
     }
 
     fs::read_link(path)
@@ -47,11 +45,9 @@ pub fn create_junction(source: &Path, target: &Path) -> AppResult<()> {
 }
 
 pub fn remove_junction(path: &Path) -> AppResult<()> {
-    if junction::exists(path)? {
-        junction::delete(path).map_err(|error| AppError::Io(std::io::Error::other(error)))?;
-    } else {
-        fs::remove_dir(path)?;
-    }
+    // Removing just the reparse data leaves an empty directory blocking the next rename.
+    junction::get_target(path)?;
+    fs::remove_dir(path)?;
     Ok(())
 }
 

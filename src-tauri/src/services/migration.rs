@@ -50,7 +50,11 @@ use std::{
 };
 use uuid::Uuid;
 
-const RESERVED_FREE_SPACE: u64 = 64 * 1024 * 1024;
+mod relocation;
+pub mod repair;
+pub use relocation::{relocate_directory, validate_relocation};
+
+pub(crate) const RESERVED_FREE_SPACE: u64 = 64 * 1024 * 1024;
 pub(super) const MIGRATION_MARKER_FILE_NAME: &str = ".dirmover-migration.json";
 #[derive(Clone, Debug)]
 pub struct MigrationOutcome {
@@ -97,7 +101,7 @@ pub fn move_directory(
     result
 }
 
-fn check_capacity(root: &str, available: u64, bytes: u64) -> AppResult<()> {
+pub(crate) fn check_capacity(root: &str, available: u64, bytes: u64) -> AppResult<()> {
     let needed = bytes.saturating_add(RESERVED_FREE_SPACE);
     if available < needed {
         return Err(AppError::Conflict(format!(
@@ -204,19 +208,21 @@ fn move_directory_inner(
     )?;
     let preflight_scan_ms = phase_start.elapsed().as_millis();
 
+    let original_identity = read_directory_identity(&source)
+        .map_err(|e| directory_error("读取原目录标识", &source, e))?;
     let mut record = MoveRecord {
         id: Uuid::new_v4(),
         source: source.to_string_lossy().into_owned(),
         destination: destination.to_string_lossy().into_owned(),
         backup_path: None,
         created_at_utc: Utc::now(),
-        source_identity: Some(
-            read_directory_identity(&source)
-                .map_err(|e| directory_error("读取原目录标识", &source, e))?,
-        ),
+        source_volume_serial: Some(original_identity.1),
+        source_identity: Some(original_identity),
         destination_file_id: None,
         destination_volume_serial: None,
         final_sync_attempts: None,
+        relocation: None,
+        rebinding: None,
         stage: PREPARING.to_string(),
     };
     storage.add_move(record.clone())?;
@@ -241,7 +247,7 @@ fn move_directory_inner(
 
         progress_update(progress, "copy", "正在复制文件到新位置…");
         let robocopy_result =
-            robocopy::run_initial_copy(&source, &destination, cancellation, trace)?;
+            robocopy::run_initial_copy(&source, &destination, cancellation, trace, false)?;
         cancellation.check()?;
         if robocopy_result.has_failures() || robocopy_result.has_fatal_error() {
             return Err(AppError::Task(format!(
@@ -278,15 +284,20 @@ fn move_directory_inner(
                 progress_update(progress, "sync", &format!("最终同步第 {sync_attempts} 轮…"));
             }
             let mirror_result =
-                robocopy::run_mirror_sync(&backup, &destination, &never_cancelled(), trace)?;
+                robocopy::run_mirror_sync(&backup, &destination, &never_cancelled(), trace, false)?;
             if mirror_result.has_failures() || mirror_result.has_fatal_error() {
                 return Err(AppError::Task(format!(
                     "最终镜像同步失败（Robocopy 退出码 {}）。",
                     mirror_result.exit_code
                 )));
             }
-            let dry_result =
-                robocopy::run_dry_run_verify(&backup, &destination, &never_cancelled(), trace)?;
+            let dry_result = robocopy::run_dry_run_verify(
+                &backup,
+                &destination,
+                &never_cancelled(),
+                trace,
+                false,
+            )?;
             if dry_result.is_converged() {
                 break;
             }
@@ -427,21 +438,7 @@ fn restore_directory_inner(
     let source = PathBuf::from(&record.source);
     let destination = PathBuf::from(&record.destination);
 
-    if !is_active(&record) {
-        return Err(AppError::Conflict(
-            "原位置不是此记录对应的有效目录联接。".to_string(),
-        ));
-    }
-    verify_recorded_destination_identity(&destination, &record, true)?;
-    if record
-        .backup_path
-        .as_ref()
-        .is_some_and(|bp| Path::new(bp).exists())
-    {
-        return Err(AppError::Conflict(
-            "仍有迁移备份未清理，请先在迁移记录中处理备份。".to_string(),
-        ));
-    }
+    repair::require_valid(&record)?;
 
     let staging = restore_staging_path(&source, record.id);
     if staging.exists() {
@@ -478,7 +475,8 @@ fn restore_directory_inner(
         )?;
 
         progress_update(progress, "copy", "正在复制回原磁盘…");
-        let copy_result = robocopy::run_initial_copy(&destination, &staging, cancellation, trace)?;
+        let copy_result =
+            robocopy::run_initial_copy(&destination, &staging, cancellation, trace, false)?;
         cancellation.check()?;
         if copy_result.has_failures() || copy_result.has_fatal_error() {
             return Err(AppError::Task(format!(
@@ -492,6 +490,7 @@ fn restore_directory_inner(
         cancellation.begin_commit()?;
         progress_update(progress, "switch", "正在停止新位置写入…");
         verify_recorded_destination_identity(&destination, &record, true)?;
+        relocation::require_junction(&source, &destination)?;
         platform::remove_junction(&source)
             .map_err(|e| directory_error("还原时移除目录联接", &source, e))?;
 
@@ -499,8 +498,13 @@ fn restore_directory_inner(
             progress_update(progress, "sync", "正在最终同步还原副本…");
             for attempt in 1..=MAX_FINAL_SYNC_ATTEMPTS {
                 verify_recorded_destination_identity(&destination, &record, true)?;
-                let mirror_result =
-                    robocopy::run_mirror_sync(&destination, &staging, &never_cancelled(), trace)?;
+                let mirror_result = robocopy::run_mirror_sync(
+                    &destination,
+                    &staging,
+                    &never_cancelled(),
+                    trace,
+                    false,
+                )?;
                 if mirror_result.has_failures() || mirror_result.has_fatal_error() {
                     return Err(AppError::Task(format!(
                         "还原最终同步失败（Robocopy 退出码 {}）。",
@@ -512,6 +516,7 @@ fn restore_directory_inner(
                     &staging,
                     &never_cancelled(),
                     trace,
+                    false,
                 )?;
                 if dry_result.is_converged() {
                     let copied_marker = staging.join(MIGRATION_MARKER_FILE_NAME);
@@ -614,6 +619,12 @@ fn recover_interrupted_inner(storage: &Storage, record_id: Uuid) -> AppResult<St
     let destination = PathBuf::from(&record.destination);
 
     let derived_backup = backup_path(&source, record.id);
+    if record.rebinding.is_some() || record.stage == crate::models::migration::stage::REBINDING {
+        return repair::resume(storage, &record);
+    }
+    if record.relocation.is_some() {
+        return relocation::recover(storage, &record);
+    }
     let staging = restore_staging_path(&source, record.id);
 
     let source_exists = entry_exists(&source)?;
@@ -773,21 +784,38 @@ pub fn move_rows(storage: &Storage) -> AppResult<Vec<MoveRow>> {
     let mut rows = storage
         .load_moves()?
         .into_iter()
-        .map(|record| MoveRow {
-            id: record.id,
-            status: status_of(&record),
-            source: record.source.clone(),
-            destination: record.destination.clone(),
-            created_at_utc: record.created_at_utc,
-            stage: record.stage.clone(),
-            recovery_available: recovery_available(&record),
+        .map(|record| {
+            let (status, repair_label) = if record.stage == ACTIVE
+                && record.relocation.is_none()
+                && record.rebinding.is_none()
+            {
+                repair::status(&record)
+            } else {
+                (status_of(&record), None)
+            };
+            MoveRow {
+                id: record.id,
+                status,
+                recovery_available: recovery_available(&record),
+                repair_label,
+                source: record.source,
+                destination: record.destination,
+                created_at_utc: record.created_at_utc,
+                stage: record.stage,
+            }
         })
         .collect::<Vec<_>>();
     rows.sort_by(|left, right| right.created_at_utc.cmp(&left.created_at_utc));
     Ok(rows)
 }
 
-pub fn status_of(record: &MoveRecord) -> String {
+fn status_of(record: &MoveRecord) -> String {
+    if record.rebinding.is_some() {
+        return "重新定位待恢复".into();
+    }
+    if record.relocation.is_some() {
+        return "二次迁移待恢复".into();
+    }
     let source = Path::new(&record.source);
     let destination = Path::new(&record.destination);
 
@@ -831,7 +859,9 @@ pub fn is_active(record: &MoveRecord) -> bool {
 // ---------------------------------------------------------------------------
 
 fn recovery_available(record: &MoveRecord) -> bool {
-    record.stage == ROLLBACK_FAILED
+    record.relocation.is_some()
+        || record.rebinding.is_some()
+        || record.stage == ROLLBACK_FAILED
         || record.stage == PREPARING
         || record.stage == CUTOVER_PLANNED
         || record.stage == SOURCE_RENAMED
@@ -847,20 +877,50 @@ fn recovery_available(record: &MoveRecord) -> bool {
 }
 
 pub(crate) fn validate_move(storage: &Storage, source: &Path, destination: &Path) -> AppResult<()> {
+    validate_transfer(storage, source, destination, None)
+}
+
+fn validate_local_path(path: &Path) -> AppResult<()> {
+    if !path.is_absolute()
+        || path.components().any(|part| match part {
+            std::path::Component::ParentDir => true,
+            std::path::Component::Normal(s) => {
+                let text = s.to_string_lossy();
+                text.ends_with([' ', '.']) || text.contains([':', '*', '?', '\0'])
+            }
+            _ => false,
+        })
+    {
+        return Err(AppError::InvalidInput(format!(
+            "请选择完整有效的本地路径：{}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn validate_transfer(
+    storage: &Storage,
+    source: &Path,
+    destination: &Path,
+    owner: Option<Uuid>,
+) -> AppResult<()> {
     if !cfg!(windows) {
         return Err(AppError::Platform(
             "目录联接迁移目前仅支持 Windows。".to_string(),
         ));
     }
+    validate_local_path(source)?;
+    validate_local_path(destination)?;
     if !source.is_dir() {
         return Err(AppError::NotFound("源目录不存在。".to_string()));
     }
-    if source.join(MIGRATION_MARKER_FILE_NAME).exists() {
+    if owner.is_none() && entry_exists(&source.join(MIGRATION_MARKER_FILE_NAME))? {
         return Err(AppError::Conflict(format!(
             "源目录包含 DirMover 保留文件 {MIGRATION_MARKER_FILE_NAME}，请先重命名该文件。"
         )));
     }
-    if destination.exists() {
+    if entry_exists(destination)? {
         return Err(AppError::Conflict(
             "目标目录已经存在，请选择其他位置。".to_string(),
         ));
@@ -893,6 +953,17 @@ pub(crate) fn validate_move(storage: &Storage, source: &Path, destination: &Path
             "目标位置与源目录在同一分区，无法释放磁盘空间。".to_string(),
         ));
     }
+    check_protected(storage, source)?;
+    check_reserved(storage.load_moves()?, source, destination, owner)?;
+    check_switch_access(source)?;
+    let parent = writable_parent(destination)?;
+    if read_directory_identity(source)?.1 == read_directory_identity(parent)?.1 {
+        return Err(AppError::Conflict("源目录与目标实际位于同一卷。".into()));
+    }
+    Ok(())
+}
+
+fn check_protected(storage: &Storage, source: &Path) -> AppResult<()> {
     if is_drive_root(source) {
         return Err(AppError::InvalidInput(
             "不能迁移整个磁盘根目录。".to_string(),
@@ -917,14 +988,82 @@ pub(crate) fn validate_move(storage: &Storage, source: &Path, destination: &Path
             "不能迁移 DirMover 程序或记录所在的目录。".to_string(),
         ));
     }
-    if storage
-        .load_moves()?
-        .iter()
-        .any(|r| storage_planner::paths_equal(Path::new(&r.source), source))
-    {
-        return Err(AppError::Conflict("此源目录已有迁移记录。".to_string()));
+    Ok(())
+}
+
+fn check_reserved(
+    records: impl IntoIterator<Item = MoveRecord>,
+    source: &Path,
+    destination: &Path,
+    owner: Option<Uuid>,
+) -> AppResult<()> {
+    for record in records {
+        for reserved in [
+            Some(record.source.as_str()),
+            Some(record.destination.as_str()),
+            record.backup_path.as_deref(),
+            record.relocation.as_ref().map(|p| p.path.as_str()),
+            record.rebinding.as_ref().map(|p| p.path.as_str()),
+        ]
+        .into_iter()
+        .flatten()
+        .map(Path::new)
+        {
+            if Some(record.id) == owner && storage_planner::paths_equal(reserved, source) {
+                continue;
+            }
+            if [source, destination].iter().any(|path| {
+                storage_planner::same_or_inside(path, reserved)
+                    || storage_planner::same_or_inside(reserved, path)
+            }) {
+                return Err(AppError::Conflict(format!(
+                    "路径与已有迁移记录重叠：{}",
+                    reserved.display()
+                )));
+            }
+        }
     }
     Ok(())
+}
+
+fn check_access(path: &Path, access: u32, action: &str) -> AppResult<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    };
+    fs::OpenOptions::new()
+        .access_mode(access)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)
+        .map(|_| ())
+        .map_err(|e| directory_error(action, path, e.into()))
+}
+
+fn check_switch_access(source: &Path) -> AppResult<()> {
+    use windows::Win32::Storage::FileSystem::DELETE;
+    check_access(source, DELETE.0, "检查目录切换权限")?;
+    writable_parent(source)?;
+    Ok(())
+}
+
+// Request the needed access on the nearest existing parent without creating probe files.
+fn writable_parent(path: &Path) -> AppResult<&Path> {
+    use windows::Win32::Storage::FileSystem::FILE_ADD_SUBDIRECTORY;
+    let mut parent = None;
+    for dir in path.ancestors().skip(1) {
+        if entry_exists(dir)? {
+            if platform::is_reparse_point(dir)? || !dir.is_dir() {
+                return Err(AppError::Conflict(format!(
+                    "父路径是链接或不是普通目录：{}",
+                    dir.display()
+                )));
+            }
+            parent.get_or_insert(dir);
+        }
+    }
+    let parent = parent.ok_or_else(|| AppError::NotFound("找不到可用的父目录。".into()))?;
+    check_access(parent, FILE_ADD_SUBDIRECTORY.0, "检查父目录创建权限")?;
+    Ok(parent)
 }
 
 fn entry_exists(path: &Path) -> AppResult<bool> {
@@ -1117,10 +1256,24 @@ fn verify_destination_identity(
     expected_move_id: Uuid,
     expected_file_id: u64,
     expected_volume_serial: u64,
-) -> AppResult<()> {
+) -> AppResult<MarkerFile> {
     verify_destination_file_identity(dest, expected_file_id, expected_volume_serial)?;
+    let marker = read_marker(dest, expected_move_id)?;
+    if !storage_planner::paths_equal(Path::new(&marker.destination), dest) {
+        return Err(AppError::Conflict(
+            "目标目录标记文件中的路径与当前目标不匹配，无法继续。".to_string(),
+        ));
+    }
+    Ok(marker)
+}
+
+fn read_marker(dest: &Path, expected_move_id: Uuid) -> AppResult<MarkerFile> {
     let marker_path = dest.join(MIGRATION_MARKER_FILE_NAME);
-    if !marker_path.exists() {
+    if !entry_exists(&marker_path)?
+        || platform::is_reparse_point(&marker_path)?
+        || !marker_path.is_file()
+        || fs::symlink_metadata(&marker_path)?.len() > 512 * 1024
+    {
         return Err(AppError::Conflict(
             "目标目录标记文件丢失，无法验证身份，已安全停止。".to_string(),
         ));
@@ -1135,11 +1288,6 @@ fn verify_destination_identity(
             expected_move_id, marker.move_id
         )));
     }
-    if !storage_planner::paths_equal(Path::new(&marker.destination), dest) {
-        return Err(AppError::Conflict(
-            "目标目录标记文件中的路径与当前目标不匹配，无法继续。".to_string(),
-        ));
-    }
     if storage_planner::same_or_inside(dest, &PathBuf::from(&marker.source))
         || storage_planner::same_or_inside(&PathBuf::from(&marker.source), dest)
     {
@@ -1147,25 +1295,14 @@ fn verify_destination_identity(
             "目标目录与源目录产生包含关系，无法继续。".to_string(),
         ));
     }
-    Ok(())
+    Ok(marker)
 }
 
-fn verify_destination_identity_safe(dest: &Path, expected_move_id: Uuid) -> AppResult<()> {
-    let marker_path = dest.join(MIGRATION_MARKER_FILE_NAME);
-    if !marker_path.exists() {
-        return Err(AppError::Conflict(
-            "目标目录无标记文件，无法确认身份，拒绝自动清理。".to_string(),
-        ));
-    }
-    let content = fs::read_to_string(&marker_path)?;
-    let marker: MarkerFile = serde_json::from_str(&content)
-        .map_err(|_| AppError::Conflict("目标目录标记文件损坏，无法确认身份。".to_string()))?;
-    if marker.move_id != expected_move_id.to_string() {
-        return Err(AppError::Conflict(
-            "目标目录 moveId 不匹配，拒绝自动清理。".to_string(),
-        ));
-    }
-    if !storage_planner::paths_equal(Path::new(&marker.destination), dest) {
+fn verify_destination_identity_safe(dest: &Path, record: &MoveRecord) -> AppResult<()> {
+    let marker = read_marker(dest, record.id)?;
+    if !storage_planner::paths_equal(Path::new(&marker.destination), dest)
+        || !storage_planner::paths_equal(Path::new(&marker.source), Path::new(&record.source))
+    {
         return Err(AppError::Conflict(
             "目标目录标记文件中的路径不匹配，拒绝自动清理。".to_string(),
         ));
@@ -1181,13 +1318,13 @@ fn verify_recorded_destination_identity(
     match (record.destination_file_id, record.destination_volume_serial) {
         (Some(file_id), Some(volume_serial)) => {
             verify_destination_file_identity(destination, file_id, volume_serial)?;
-            if destination.join(MIGRATION_MARKER_FILE_NAME).exists() {
-                verify_destination_identity_safe(destination, record.id)?;
+            if entry_exists(&destination.join(MIGRATION_MARKER_FILE_NAME))? {
+                verify_destination_identity_safe(destination, record)?;
             }
             Ok(())
         }
-        _ if destination.join(MIGRATION_MARKER_FILE_NAME).exists() => {
-            verify_destination_identity_safe(destination, record.id)
+        _ if entry_exists(&destination.join(MIGRATION_MARKER_FILE_NAME))? => {
+            verify_destination_identity_safe(destination, record)
         }
         _ if allow_legacy_without_marker => Ok(()),
         _ => Err(AppError::Conflict(
@@ -1259,7 +1396,7 @@ fn never_cancelled() -> CancellationFlag {
 }
 
 fn protected_roots() -> Vec<PathBuf> {
-    [
+    let mut roots: Vec<_> = [
         "WINDIR",
         "PROGRAMFILES",
         "PROGRAMFILES(X86)",
@@ -1272,7 +1409,13 @@ fn protected_roots() -> Vec<PathBuf> {
     .filter_map(std::env::var_os)
     .filter(|value| !value.is_empty())
     .map(PathBuf::from)
-    .collect()
+    .collect();
+    if let Some(profile) = std::env::var_os("USERPROFILE").filter(|value| !value.is_empty()) {
+        let app_data = PathBuf::from(profile).join("AppData");
+        roots.push(app_data.join("LocalLow"));
+        roots.push(app_data);
+    }
+    roots
 }
 
 fn is_drive_root(path: &Path) -> bool {
@@ -1401,7 +1544,7 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    fn recovery_fixture() -> (std::path::PathBuf, Storage, MoveRecord) {
+    pub(super) fn recovery_fixture() -> (std::path::PathBuf, Storage, MoveRecord) {
         let root = std::env::temp_dir().join(format!("dirmover-recovery-{}", Uuid::new_v4()));
         let source = root.join("source");
         let destination = root.join("destination");
@@ -1425,10 +1568,13 @@ mod tests {
             destination: destination.to_string_lossy().into_owned(),
             backup_path: None,
             created_at_utc: Utc::now(),
+            source_volume_serial: None,
             source_identity: Some(read_directory_identity(&source).unwrap()),
             destination_file_id: Some(file_id),
             destination_volume_serial: Some(volume_serial),
             final_sync_attempts: None,
+            relocation: None,
+            rebinding: None,
             stage: CUTOVER_PLANNED.to_string(),
         };
         storage.add_move(record.clone()).unwrap();

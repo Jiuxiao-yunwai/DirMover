@@ -38,6 +38,46 @@ impl Drop for TestTree {
 }
 
 #[test]
+fn file_usage_finds_a_real_lock_and_releases_the_session_for_a_recheck() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = crate::test_support::TestDir::new("file-usage");
+    let nested = dir.0.join("中文数据");
+    fs::create_dir(&nested).unwrap();
+    let file = nested.join("正在使用.txt");
+    fs::write(&file, b"data").unwrap();
+    let handle = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&file)
+        .unwrap();
+    assert!(
+        estimate_space(&dir.0, 4096)
+            .unwrap_err()
+            .to_string()
+            .contains("正在使用.txt")
+    );
+    let result = file_usage(&dir.0).unwrap();
+    assert_eq!((result.files, result.skipped), (1, 0));
+    assert!(
+        result
+            .processes
+            .iter()
+            .any(|app| app.pid == std::process::id()),
+        "{:?}",
+        result.processes
+    );
+    drop(handle);
+    assert!(estimate_space(&dir.0, 4096).is_ok());
+    assert!(
+        file_usage(&dir.0)
+            .unwrap()
+            .processes
+            .iter()
+            .all(|app| app.pid != std::process::id())
+    );
+}
+
+#[test]
 fn migrated_targets_use_small_walk_and_preserve_totals_on_volume_fallback() {
     let tree = TestTree::new();
     let mut roots = Vec::new();
@@ -492,6 +532,7 @@ fn scan_children_by_enumeration_baseline(
         root_bytes: root_stats.bytes,
         root_allocated_bytes: root_stats.allocated_bytes,
         root_files: root_stats.files,
+        root_errors: root_stats.errors,
         engine: "兼容模式".to_string(),
         created_at_utc: Utc::now(),
     })

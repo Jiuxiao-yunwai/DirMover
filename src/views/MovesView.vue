@@ -6,9 +6,11 @@ import BaseDialog from "@/components/base/BaseDialog.vue";
 import TaskProgress from "@/components/business/TaskProgress.vue";
 import { mergeTaskState } from "@/utils/taskState";
 import MoveTable from "@/components/business/MoveTable.vue";
+import MoveRepairDialog from "@/components/business/MoveRepairDialog.vue";
+import MigrationEstimate from "@/components/business/MigrationEstimate.vue";
 import { api } from "@/services/api";
 import { normalizeAppError } from "@/services/tauri";
-import type { BootstrapData, MoveRow, TaskDescriptor, TaskEvent } from "@/types/domain";
+import type { BootstrapData, MigrationRequest, MoveRow, RepairRequest, TaskDescriptor, TaskEvent } from "@/types/domain";
 import { copyText } from "@/utils/format";
 
 const props = defineProps<{ bootstrap: BootstrapData }>();
@@ -16,6 +18,7 @@ const emit = defineEmits<{
   status: [message: string];
   busy: [busy: boolean];
   refreshData: [];
+  checked: [moves: MoveRow[]];
   notify: [message: string, tone?: "info" | "success" | "warning" | "error"];
 }>();
 
@@ -23,7 +26,17 @@ const rows = shallowRef<MoveRow[]>(props.bootstrap.moves);
 const selected = ref<MoveRow | null>(null);
 const activeTask = shallowRef<TaskDescriptor | null>(null);
 const confirmRestoreOpen = ref(false);
-const pendingAction = ref<"refresh" | "restore" | "recover" | null>(null);
+const pendingAction = ref<"refresh" | "restore" | "recover" | "relocate" | "repair" | "archive" | null>(null);
+const anomaliesOnly = ref(false);
+const anomalies = computed(() => rows.value.filter(row => row.repairLabel || row.recoveryAvailable));
+const visibleRows = computed(() => anomaliesOnly.value ? anomalies.value : rows.value);
+const repairRow = shallowRef<MoveRow | null>(null);
+const archive = shallowRef<MoveRow[] | null>(null);
+watch(visibleRows, (moves) => {
+  if (selected.value && !moves.some(row => selected.value?.id === row.id)) selected.value = null;
+});
+const relocation = shallowRef<{ row: MoveRow; request: MigrationRequest } | null>(null);
+const relocationReady = ref(false);
 const cancelling = ref(false);
 const sizes = ref<Record<string, number>>({});
 const measuring = ref<string | null>(null);
@@ -55,6 +68,7 @@ const refresh = async (): Promise<void> => {
     if (revision !== rowsRevision) return;
     sizes.value = {};
     rows.value = moves;
+    emit("checked", moves);
     if (selected.value) selected.value = moves.find((move) => move.id === selected.value?.id) ?? null;
     emit("status", `已检查 ${rows.value.length} 条迁移记录`);
   } catch (error: unknown) {
@@ -64,7 +78,7 @@ const refresh = async (): Promise<void> => {
   }
 };
 
-const measurable = computed(() => rows.value.filter(row => row.status.startsWith("有效")));
+const measurable = computed(() => visibleRows.value.filter(row => row.status.startsWith("有效")));
 const measureRows = async (items: MoveRow[]): Promise<void> => {
   if (busy.value) return;
   const revision = rowsRevision;
@@ -102,6 +116,48 @@ const requestRestore = (): void => {
   confirmRestoreOpen.value = true;
 };
 
+const canRelocate = computed(() => selected.value?.stage === "Active" && selected.value.status === "有效" && !selected.value.recoveryAvailable);
+
+const chooseRelocation = async (): Promise<void> => {
+  const row = selected.value;
+  if (!row || busy.value || !canRelocate.value) return;
+  pendingAction.value = "relocate";
+  try {
+    if (!props.bootstrap.isAdministrator) {
+      await elevate();
+      return;
+    }
+    const root = await api.chooseDirectory("选择新的托管根目录");
+    if (!root) return;
+    const plan = await api.planMigration(row.source, root);
+    if (!plan.available || !plan.destination) {
+      emit("notify", plan.reason ?? "无法使用此目标目录。", "warning");
+      return;
+    }
+    relocationReady.value = false;
+    relocation.value = { row, request: { source: row.destination, destination: plan.destination } };
+  } catch (error: unknown) {
+    notifyError(error);
+  } finally {
+    pendingAction.value = null;
+  }
+};
+
+const relocate = async (): Promise<void> => {
+  const plan = relocation.value;
+  if (!plan || !relocationReady.value || busy.value) return;
+  pendingAction.value = "relocate";
+  try {
+    activeTask.value = await api.startRelocation(plan.row.id, plan.request, onTaskEvent);
+    relocation.value = null;
+    delete sizes.value[plan.row.id];
+  } catch (error: unknown) {
+    notifyError(error);
+  } finally {
+    pendingAction.value = null;
+  }
+};
+
 const restore = async (): Promise<void> => {
   const row = selected.value;
   if (!row || busy.value) return;
@@ -135,6 +191,45 @@ const recover = async (): Promise<void> => {
   }
 };
 
+const showArchive = async (): Promise<void> => {
+  if (busy.value) return;
+  pendingAction.value = "archive";
+  try { archive.value = await api.archivedMoves(); }
+  catch (error: unknown) { notifyError(error); }
+  finally { pendingAction.value = null; }
+};
+
+const inspect = (row: MoveRow | null): void => {
+  if (busy.value || !row?.repairLabel) return;
+  selected.value = row;
+  repairRow.value = row;
+};
+
+const repair = async (request: RepairRequest, restoreAfter = false): Promise<void> => {
+  if (busy.value) return;
+  if (restoreAfter && !props.bootstrap.isAdministrator) {
+    pendingAction.value = "repair";
+    try { await elevate(); }
+    finally { pendingAction.value = null; }
+    return;
+  }
+  pendingAction.value = "repair";
+  emit("status", "正在复查迁移记录并处理…");
+  try {
+    const message = await api.repairMove(request);
+    emit("status", message);
+    emit("notify", message, "success");
+    if (restoreAfter) activeTask.value = await api.startRestore(request.recordId, onTaskEvent);
+  } catch (error: unknown) {
+    notifyError(error);
+  } finally {
+    repairRow.value = null;
+    archive.value = null;
+    emit("refreshData");
+    pendingAction.value = null;
+  }
+};
+
 const onTaskEvent = (event: TaskEvent): void => {
   activeTask.value = mergeTaskState(activeTask.value ?? undefined, event.task);
   emit("status", event.task.message);
@@ -146,7 +241,7 @@ const onTaskEvent = (event: TaskEvent): void => {
   } else if (event.type === "failed") {
     emit("notify", event.message, "error");
   } else {
-    emit("notify", "还原任务已取消。", "warning");
+    emit("notify", event.task.kind === "migration" ? "二次迁移已取消。" : "还原任务已取消。", "warning");
   }
 };
 
@@ -167,8 +262,13 @@ const openMove = async (row: MoveRow): Promise<void> => {
   try {
     await api.openPath(row.source);
   } catch {
-    await api.openPath(row.destination);
+    await openTarget(row);
   }
+};
+
+const openTarget = async (row: MoveRow): Promise<void> => {
+  try { await api.openPath(row.destination); }
+  catch (error: unknown) { notifyError(error); }
 };
 
 const copyMove = async (row: MoveRow): Promise<void> => {
@@ -208,39 +308,37 @@ const notifyError = (error: unknown): void => {
 <template>
   <section class="view">
     <header class="page-header">
-      <h1>迁移记录</h1>
-      <span>{{ rows.length }} 条记录</span>
+      <div class="heading"><h1>迁移记录</h1><span class="badge">{{ rows.length }} 条</span></div>
+      <div class="view-actions">
+        <BaseButton icon="archive" variant="subtle" :disabled="busy" :loading="pendingAction === 'archive'" @click="showArchive">已归档</BaseButton>
+        <BaseButton icon="folder" variant="subtle" :disabled="busy" @click="openStore">打开记录位置</BaseButton>
+        <BaseButton icon="file" variant="subtle" @click="openDiagnostics">诊断日志</BaseButton>
+        <BaseButton icon="refresh" variant="primary" :disabled="busy" :loading="pendingAction === 'refresh'" @click="refresh">重新检查</BaseButton>
+      </div>
     </header>
-
-    <div class="toolbar">
-      <BaseButton :disabled="busy || !measurable.length" @click="measureRows(measurable)">一键检测大小</BaseButton>
-      <BaseButton :disabled="busy" :loading="pendingAction === 'refresh'" @click="refresh">重新检查</BaseButton>
-      <BaseButton
-        variant="primary"
-        :disabled="busy || !selected || !selected.status.startsWith('有效')"
-        @click="requestRestore"
-      >
-        还原选中项
-      </BaseButton>
-      <BaseButton
-        :disabled="busy || !selected?.recoveryAvailable"
-        :loading="pendingAction === 'recover'"
-        @click="recover"
-      >
-        恢复中断操作
-      </BaseButton>
-      <BaseButton :disabled="busy" @click="openStore">打开记录位置</BaseButton>
-      <BaseButton @click="openDiagnostics">诊断日志</BaseButton>
-      <BaseButton v-if="taskActive" :disabled="!activeTask?.canCancel || cancelling" @click="cancel">{{ activeTask?.canCancel ? "停止" : activeTask?.cancelRequested ? "正在停止" : "安全收尾中" }}</BaseButton>
-    </div>
 
     <div v-if="activeTask?.state === 'queued' || activeTask?.state === 'running'" class="task-progress">
       <TaskProgress :task="activeTask" />
+      <BaseButton :disabled="!activeTask.canCancel || cancelling" @click="cancel">{{ activeTask.canCancel ? "停止" : activeTask.cancelRequested ? "正在停止" : "安全收尾中" }}</BaseButton>
     </div>
 
-    <section class="content-panel">
+    <section class="content-panel panel">
+      <div class="toolbar">
+        <label :class="{ filtered: anomaliesOnly }">
+          <input v-model="anomaliesOnly" type="checkbox" :disabled="busy" />
+          仅显示异常 <span :class="['badge', { warn: anomalies.length }]">{{ anomalies.length }}</span>
+        </label>
+        <div class="view-actions">
+          <BaseButton size="small" icon="scan" :disabled="busy || !measurable.length" @click="measureRows(measurable)">一键检测大小</BaseButton>
+          <BaseButton size="small" icon="tools" :variant="selected?.repairLabel ? 'primary' : 'secondary'" :disabled="busy || !selected?.repairLabel" @click="inspect(selected)">修复异常</BaseButton>
+          <BaseButton size="small" :disabled="busy || !selected?.recoveryAvailable" :loading="pendingAction === 'recover'" @click="recover">恢复中断操作</BaseButton>
+          <BaseButton size="small" icon="moves" :disabled="busy || !canRelocate" title="将已迁移的数据直接移到另一分区，保留原路径" @click="chooseRelocation">二次迁移</BaseButton>
+          <BaseButton size="small" icon="back" :disabled="busy || selected?.stage !== 'Active' || selected.status !== '有效'" @click="requestRestore">还原选中项</BaseButton>
+        </div>
+      </div>
       <MoveTable
-        :rows="rows"
+        :rows="visibleRows"
+        :anomalies-only="anomaliesOnly"
         :sizes="sizes"
         :measuring="measuring"
         :busy="busy"
@@ -249,10 +347,59 @@ const notifyError = (error: unknown): void => {
         @restore="selected = $event; requestRestore()"
         @select="selected = $event"
         @open="openMove"
+        @target="openTarget"
+        @repair="inspect"
         @copy="copyMove"
       />
     </section>
   </section>
+
+  <MoveRepairDialog
+    v-if="repairRow"
+    :row="repairRow"
+    :busy="busy"
+    @close="repairRow = null"
+    @submit="repair"
+  />
+  <BaseDialog
+    :open="archive !== null"
+    title="已归档的迁移记录"
+    description="恢复记录只会将它放回列表并重新检查。不会重建联接、恢复文件或覆盖已有迁移。"
+    width="680px"
+    @close="!busy && (archive = null)"
+  >
+    <p v-if="!archive?.length" class="dialog-text">暂无归档记录。</p>
+    <div v-for="item in archive" :key="item.id" class="archive-row">
+      <div><strong>{{ item.source }}</strong><div class="dialog-text">{{ item.destination }}</div></div>
+      <BaseButton size="small" :disabled="busy" @click="repair({ recordId: item.id, action: 'unarchive' })">恢复记录</BaseButton>
+    </div>
+    <template #footer><BaseButton :disabled="busy" @click="archive = null">关闭</BaseButton></template>
+  </BaseDialog>
+
+  <BaseDialog
+    :open="!!relocation"
+    title="确认二次迁移"
+    description="直接复制到新分区，验证原联接切换成功后再清理旧数据。"
+    width="620px"
+    @close="!busy && (relocation = null)"
+  >
+    <template v-if="relocation">
+      <dl>
+        <dt>原路径不变</dt><dd>{{ relocation.row.source }}</dd>
+        <dt>当前数据</dt><dd>{{ relocation.request.source }}</dd>
+        <dt>新位置</dt><dd>{{ relocation.request.destination }}</dd>
+      </dl>
+      <MigrationEstimate
+        :plans="[relocation.request]"
+        :record-id="relocation.row.id"
+        @ready="relocationReady = $event"
+      />
+    </template>
+    <template #footer>
+      <BaseButton :disabled="busy" @click="relocation = null">取消</BaseButton>
+      <BaseButton variant="primary" :disabled="busy || !relocationReady" :loading="pendingAction === 'relocate'" @click="relocate">开始二次迁移</BaseButton>
+    </template>
+  </BaseDialog>
 
   <BaseDialog
     :open="confirmRestoreOpen"
@@ -276,63 +423,55 @@ const notifyError = (error: unknown): void => {
 
 <style scoped>
 .view {
-  display: grid;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
   height: 100%;
-  min-height: 0;
-  grid-template-rows: auto auto auto minmax(0, 1fr);
-  gap: var(--space-3);
-  padding: var(--space-4) var(--space-5);
+  padding: 18px var(--space-5) var(--space-4);
 }
-
-.page-header {
+.heading, .toolbar label, .toolbar {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  min-height: 52px;
-}
-
-h1 {
-  font-size: var(--font-size-title);
-  font-weight: 650;
-}
-
-.page-header p,
-.page-header > span {
-  color: var(--text-secondary);
-  font-size: var(--font-size-small);
-}
-
-.toolbar {
-  display: flex;
-  flex-wrap: wrap;
   gap: var(--space-2);
+}
+.heading { white-space: nowrap; gap: 12px; }
+.toolbar {
+  justify-content: space-between;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--border-subtle);
+  flex-wrap: wrap;
+}
+.toolbar label { font-size: 13px; font-weight: 500; }
+.filtered { color: var(--accent); }
+.toolbar .view-actions { flex-wrap: wrap; }
+.archive-row {
+  display: grid;
+  gap: 10px;
+  align-items: center;
+  grid-template-columns: minmax(0, 1fr) auto;
+  overflow-wrap: anywhere;
+  padding: var(--space-3) 0;
+  border-bottom: 1px solid var(--border-subtle);
 }
 
 .task-progress {
   display: grid;
-  gap: var(--space-2);
-  padding: var(--space-2) var(--space-3);
-  border: 1px solid var(--border-subtle);
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 16px;
   border-radius: var(--radius-medium);
   background: var(--accent-subtle);
 }
-
-.task-progress > div {
-  display: flex;
-  justify-content: space-between;
-  color: var(--text-secondary);
-  font-size: var(--font-size-small);
-}
-
 .content-panel {
-  grid-row: 4;
-  min-height: 0;
-  overflow: hidden;
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-medium);
-  background: var(--surface-primary);
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  flex: 1;
 }
-
+@media (max-width: 1100px) {
+  .view-actions { gap: 5px; }
+  .view-actions .base-button { padding-inline: 7px; }
+}
 .dialog-text {
   color: var(--text-secondary);
 }

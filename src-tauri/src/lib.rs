@@ -31,12 +31,18 @@ pub fn run() {
             commands::scan::cancel_task,
             commands::scan::get_task,
             commands::scan::query_scan_result,
+            commands::scan::folder_usage_history,
             commands::scan::detect_links,
             commands::migration::start_migration,
+            commands::migration::start_relocation,
             commands::migration::start_migrations,
             commands::migration::start_restore,
             commands::migration::recover_move,
+            commands::migration::inspect_move,
+            commands::migration::repair_move,
+            commands::migration::archived_moves,
             commands::migration::estimate_migration,
+            commands::migration::detect_file_usage,
             commands::migration::measure_move,
             commands::migration::list_moves
         ])

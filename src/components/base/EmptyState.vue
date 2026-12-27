@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import AppIcon from "./AppIcon.vue";
 defineProps<{
   title: string;
   description: string;
@@ -7,7 +8,7 @@ defineProps<{
 
 <template>
   <div class="empty-state">
-    <div class="empty-mark" aria-hidden="true">—</div>
+    <div class="empty-mark"><AppIcon name="folder" :size="27" /></div>
     <strong>{{ title }}</strong>
     <p>{{ description }}</p>
     <slot />
@@ -17,7 +18,9 @@ defineProps<{
 <style scoped>
 .empty-state {
   display: grid;
-  min-height: 220px;
+  min-height: min(180px, 100%);
+  height: 100%;
+  overflow: auto;
   place-items: center;
   align-content: center;
   gap: var(--space-2);
@@ -28,12 +31,12 @@ defineProps<{
 
 .empty-mark {
   display: grid;
-  width: 36px;
-  height: 36px;
+  width: 50px;
+  height: 50px;
   place-items: center;
-  border: 1px solid var(--border-subtle);
-  border-radius: 50%;
-  background: var(--surface-secondary);
+  border-radius: var(--radius-large);
+  background: var(--accent-subtle);
+  color: var(--accent);
 }
 
 strong {

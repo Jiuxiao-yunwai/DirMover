@@ -146,6 +146,7 @@ mod tests {
             links: Vec::new(),
             root_bytes: 0,
             root_allocated_bytes: 0,
+            root_errors: 0,
             root_files: 0,
             engine: "test".into(),
             created_at_utc: chrono::Utc::now(),

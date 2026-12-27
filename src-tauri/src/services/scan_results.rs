@@ -124,6 +124,7 @@ mod tests {
             links: Vec::new(),
             root_bytes: 7,
             root_allocated_bytes: 8,
+            root_errors: 0,
             root_files: 1,
             folders: (0..count)
                 .rev()

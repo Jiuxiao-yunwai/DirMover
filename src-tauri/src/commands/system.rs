@@ -102,7 +102,11 @@ pub async fn plan_migration(
         });
     };
 
-    if let Err(error) = storage_planner::validate_managed_root(&root, Some(&source_path)) {
+    let current = platform::link_target(&source_path)?;
+    if let Err(error) = storage_planner::validate_managed_root(
+        &root,
+        Some(current.as_deref().unwrap_or(&source_path)),
+    ) {
         return Ok(MigrationPlan {
             source,
             category_key: category.key.to_string(),

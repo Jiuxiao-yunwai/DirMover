@@ -114,6 +114,7 @@ fn scan_with_workers(
         root_bytes: entries.stats.bytes,
         root_allocated_bytes: entries.stats.allocated_bytes,
         root_files: entries.stats.files,
+        root_errors: entries.stats.errors,
         engine: "兼容模式".to_string(),
         created_at_utc: Utc::now(),
     })

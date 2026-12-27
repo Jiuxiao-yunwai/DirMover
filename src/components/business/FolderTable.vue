@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref } from "vue";
 import BaseContextMenu from "@/components/base/BaseContextMenu.vue";
+import AppIcon from "@/components/base/AppIcon.vue";
 import EmptyState from "@/components/base/EmptyState.vue";
 import type { FolderRow, SortDirection, SortField } from "@/types/domain";
 import { normalizeColumnRatios, resizeColumnPair } from "@/utils/columnSizing";
-import { formatBytes, formatInteger } from "@/utils/format";
+import { formatByteChange, formatBytes, formatInteger } from "@/utils/format";
 
 const props = defineProps<{
   rows: FolderRow[];
@@ -21,6 +22,7 @@ const emit = defineEmits<{
   sort: [field: SortField];
   open: [row: FolderRow];
   copy: [row: FolderRow];
+  history: [row: FolderRow];
 }>();
 
 const menu = ref({ open: false, x: 0, y: 0, row: null as FolderRow | null });
@@ -31,14 +33,9 @@ const minimumColumnWidths = [36, 140, 100, 100, 100, 76, 98];
 const usageColumns = [
   { field: "bytes", label: "逻辑占用", hint: "文件压缩前的大小，包含已迁移目录在目标位置的文件" },
   { field: "allocatedBytes", label: "实际占用", hint: "当前扫描位置的磁盘占用，排除迁移目标位置的数据" },
-  { field: "changeBytes", label: "较上次", hint: "实际占用与上次扫描的差值，首次扫描或数据不完整时显示 —" },
+  { field: "changeBytes", label: "较上次", hint: "实际占用与上次有效扫描的差值，首次扫描或数据不完整时显示 —" },
 ] as const;
 
-const changeLabel = (change: number | null | undefined): string => {
-  if (change == null) return "—";
-  if (change === 0) return "0 B";
-  return (change > 0 ? "+" : "−") + formatBytes(Math.abs(change));
-};
 let stopPointerResize: (() => void) | null = null;
 const selectedSet = computed(() => new Set(props.selectedPaths));
 const allSelected = computed(
@@ -142,16 +139,15 @@ onBeforeUnmount(() => {
 
 const showMenu = (event: MouseEvent, row: FolderRow): void => {
   event.preventDefault();
-  if (!selectedSet.value.has(row.fullPath)) emit("toggle", row);
   menu.value = {
     open: true,
     x: Math.min(event.clientX, window.innerWidth - 205),
-    y: Math.min(event.clientY, window.innerHeight - 92),
+    y: Math.min(event.clientY, window.innerHeight - 110),
     row,
   };
 };
 
-const invokeMenu = (action: "open" | "copy"): void => {
+const invokeMenu = (action: "open" | "copy" | "history"): void => {
   const row = menu.value.row;
   menu.value.open = false;
   if (row) emit(action, row);
@@ -161,12 +157,12 @@ const invokeMenu = (action: "open" | "copy"): void => {
 <template>
   <div class="table-shell">
     <div v-if="rows.length > 0" class="table-scroll">
-      <table ref="table" :class="{ resizing: resizingColumn !== null }">
+      <table ref="table" class="data-table" :class="{ resizing: resizingColumn !== null }">
         <colgroup>
           <col class="selection-column-width" :style="columnStyle(0)" />
           <col class="folder-column-width" :style="columnStyle(1)" />
           <col class="usage-column-width" :style="columnStyle(2)" />
-          <col class="usage-column-width" :style="columnStyle(3)" />
+          <col class="allocation-column-width" :style="columnStyle(3)" />
           <col class="usage-column-width" :style="columnStyle(4)" />
           <col class="count-column-width" :style="columnStyle(5)" />
           <col class="status-column-width" :style="columnStyle(6)" />
@@ -317,7 +313,7 @@ const invokeMenu = (action: "open" | "copy"): void => {
             v-for="row in rows"
             :key="row.fullPath"
             data-app-context-menu
-            :class="{ selected: selectedSet.has(row.fullPath) }"
+            :class="{ selected: selectedSet.has(row.fullPath), 'menu-target': menu.open && menu.row?.fullPath === row.fullPath }"
             :data-status="statusTone(row)"
             tabindex="0"
             @click="$emit('toggle', row)"
@@ -335,11 +331,17 @@ const invokeMenu = (action: "open" | "copy"): void => {
               />
             </td>
             <td class="align-left folder-name" :title="row.fullPath">
-              <span class="row-marker" />
-              {{ row.name }}
+              <span class="folder-label">
+                <AppIcon v-if="row.isLink" name="links" :size="18" />
+                <svg v-else class="folder-icon" width="18" height="17" viewBox="0 0 20 18" aria-hidden="true">
+                  <path fill="var(--folder-tab)" d="M1 3q0-2 2-2h5l2 2h7q2 0 2 2v9q0 2-2 2H3q-2 0-2-2Z" />
+                  <path fill="var(--folder-fill)" d="M1 6h18v8q0 2-2 2H3q-2 0-2-2Z" />
+                </svg>
+                <span>{{ row.name }}</span>
+              </span>
             </td>
             <td :title="row.measured ? formatInteger(row.bytes) + ' 字节' : undefined">
-              {{ row.measured ? formatBytes(row.bytes) : "未扫描" }}
+              {{ row.measured ? formatBytes(row.bytes) : "—" }}
             </td>
             <td
               class="usage-cell"
@@ -349,20 +351,18 @@ const invokeMenu = (action: "open" | "copy"): void => {
                   : '未扫描'
               "
             >
-              <span
-                v-if="row.measured && row.allocatedBytes > 0"
-                class="usage-bar"
-                :style="{ width: `${allocatedPercentage(row)}%` }"
-              />
-              <span class="usage-value">
-                {{ row.measured ? formatBytes(row.allocatedBytes) : "未扫描" }}
-              </span>
+              <div class="amount">
+                <span v-if="row.measured && totalAllocatedBytes > 0" class="usage-track" aria-hidden="true">
+                  <span v-if="row.allocatedBytes" class="usage-bar" :style="{ width: allocatedPercentage(row) + '%' }" />
+                </span>
+                <span>{{ row.measured ? formatBytes(row.allocatedBytes) : "—" }}</span>
+              </div>
             </td>
             <td
               :class="{ growth: (row.changeBytes ?? 0) > 0, reduction: (row.changeBytes ?? 0) < 0 }"
-              :title="row.changeBytes == null ? '暂无可比较的扫描记录' : '实际占用变化 ' + changeLabel(row.changeBytes)"
+              :title="row.changeBytes == null ? '暂无可比较的扫描记录' : '实际占用变化 ' + formatByteChange(row.changeBytes)"
             >
-              {{ changeLabel(row.changeBytes) }}
+              {{ formatByteChange(row.changeBytes) }}
             </td>
             <td>{{ row.measured ? formatInteger(row.fileCount) : "—" }}</td>
             <td :title="row.linkTarget ?? row.note">
@@ -398,6 +398,9 @@ const invokeMenu = (action: "open" | "copy"): void => {
     <button type="button" role="menuitem" @click="invokeMenu('open')">
       在文件资源管理器中打开
     </button>
+    <button type="button" role="menuitem" @click="invokeMenu('history')">
+      查看占用曲线
+    </button>
     <button type="button" role="menuitem" @click="invokeMenu('copy')">
       复制完整路径
     </button>
@@ -405,37 +408,11 @@ const invokeMenu = (action: "open" | "copy"): void => {
 </template>
 
 <style scoped>
-.table-shell,
-.table-scroll {
-  min-height: 0;
-  height: 100%;
-}
-
-.table-scroll {
-  overflow-x: hidden;
-  overflow-y: auto;
-}
-
-table {
-  width: 100%;
-  border-collapse: separate;
-  border-spacing: 0;
-  table-layout: fixed;
-}
-
-th {
-  position: sticky;
-  z-index: 10;
-  top: 0;
-  height: 34px;
-  padding: 0 var(--space-3);
-  border-bottom: 1px solid var(--border-subtle);
-  color: var(--text-secondary);
-  background: var(--surface-secondary);
-  font-size: var(--font-size-small);
-  font-weight: 600;
-  text-align: right;
-}
+.table-shell, .table-scroll { min-height: 0; height: 100%; }
+.table-scroll { overflow: hidden auto; scrollbar-gutter: stable; }
+th { text-align: right; }
+.data-table th { overflow: visible; }
+th[aria-sort="ascending"], th[aria-sort="descending"], th button:hover { color: var(--accent); }
 
 th button {
   display: inline-flex;
@@ -444,6 +421,7 @@ th button {
   align-items: center;
   justify-content: flex-end;
   gap: 6px;
+  padding: 0 2px;
   white-space: nowrap;
   color: inherit;
   background: transparent;
@@ -483,42 +461,14 @@ th button {
   outline-offset: -2px;
 }
 
-.selection-column-width {
-  width: 42px;
-}
-
-.selection-column,
-.selection-cell {
-  padding: 0;
-  text-align: center;
-}
-
-.selection-column input,
-.selection-cell input {
-  width: 15px;
-  height: 15px;
-  accent-color: var(--accent);
-}
-
-.folder-column button {
-  justify-content: flex-start;
-}
-
-.folder-column-width {
-  width: auto;
-}
-
-.usage-column-width {
-  width: 106px;
-}
-
-.count-column-width {
-  width: 12%;
-}
-
-.status-column-width {
-  width: 15%;
-}
+.selection-column-width { width: 42px; }
+.data-table .selection-column, .data-table .selection-cell { padding: 0; text-align: center; }
+.folder-column button { justify-content: flex-start; padding-left: 0; }
+.folder-column-width { width: auto; }
+.usage-column-width { width: clamp(102px, 10vw, 158px); }
+.allocation-column-width { width: clamp(138px, 16vw, 270px); }
+.count-column-width { width: clamp(78px, 8vw, 155px); }
+.status-column-width { width: clamp(106px, 10vw, 160px); }
 
 .sort-indicator {
   width: 0;
@@ -535,89 +485,32 @@ th button {
   border-top: 6px solid currentColor;
 }
 
-td {
-  height: 32px;
-  padding: 0 var(--space-3);
-  overflow: hidden;
-  border-bottom: 1px solid var(--border-subtle);
-  color: var(--text-secondary);
-  font-variant-numeric: tabular-nums;
-  text-align: right;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+.data-table td { height: 37px; text-align: right; }
+.data-table .folder-name { color: var(--text-primary); text-align: left; font-weight: 500; }
+.folder-label, .amount { display: flex; align-items: center; gap: 9px; }
+.folder-label svg { flex-shrink: 0; color: var(--accent); }
+.folder-label span { overflow: hidden; text-overflow: ellipsis; }
+.amount { justify-content: flex-end; }
+.usage-track {
+  flex: 1;
+  align-self: center;
+  height: 5px;
+  border-radius: 6px;
+  background: var(--surface-tertiary);
 }
-
-th:not(:last-child),
-td:not(:last-child) {
-  border-right: 1px solid color-mix(in srgb, var(--border-subtle) 72%, transparent);
-}
-
-tbody tr {
-  background: var(--surface-primary);
-}
-
-tbody tr:hover {
-  background: var(--surface-hover);
-}
-
-tbody tr.selected {
-  background: var(--surface-selected);
-}
-
-tbody tr:focus-visible {
-  position: relative;
-  z-index: 2;
-  outline-offset: -2px;
-}
-
-.align-left {
-  text-align: left;
-}
-
-.folder-name {
-  color: var(--text-primary);
-}
-
-.usage-cell {
-  position: relative;
-}
-
-.usage-bar {
-  position: absolute;
-  inset: 3px auto 3px 0;
-  min-width: 2px;
-  border-radius: 0 3px 3px 0;
-  background: color-mix(in srgb, var(--accent) 18%, transparent);
-  pointer-events: none;
-}
-
-.usage-value {
-  position: relative;
-  z-index: 1;
-}
-
-.row-marker {
-  display: inline-block;
-  width: 6px;
-  height: 6px;
-  margin-right: var(--space-2);
-  border-radius: 50%;
-  background: var(--status-color);
-}
-
-tr[data-status="pending"] { --status-color: var(--text-secondary); }
-tr[data-status="scanned"] { --status-color: light-dark(#006c70, #63d5ce); }
-tr[data-status="moved"] { --status-color: light-dark(#116c26, #78c878); }
-tr[data-status="link"] { --status-color: light-dark(#175da3, #79bfff); }
-tr[data-status="cleanup"] { --status-color: light-dark(#8a5100, #f5c46b); }
-tr[data-status="missing"] { --status-color: light-dark(#b1241a, #ff8a7f); }
-tr[data-status="broken"] { --status-color: light-dark(#7733a5, #d4a1ff); }
-tr[data-status="unreadable"] { --status-color: light-dark(#a32263, #ff9dca); }
-
-.status {
-  color: var(--status-color);
-}
-
-.growth { color: var(--danger); }
-.reduction { color: var(--success); }
+.usage-track + span { min-width: 66px; color: var(--text-primary); }
+.usage-bar { display: block; height: 100%; min-width: 2px; background: var(--data-blue); border-radius: inherit; }
+.status { display: inline-flex; gap: 6px; align-items: center; font-size: 12px; color: var(--status-color); }
+.status::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+tr[data-status="scanned"] { --status-color: var(--success); }
+tr[data-status="moved"] { --status-color: var(--accent); }
+tr[data-status="link"] { --status-color: var(--violet); }
+tr[data-status="cleanup"], tr[data-status="unreadable"] { --status-color: var(--warning); }
+tr[data-status="missing"], tr[data-status="broken"] { --status-color: var(--danger); }
+tr[data-status="pending"] td:not(.folder-name) { color: var(--text-disabled); }
+tr[data-status="pending"] .status { color: var(--text-secondary); }
+tr[data-status="pending"] .status::before { background: var(--border-strong); }
+.data-table td.growth { color: var(--danger); }
+.data-table td.reduction { color: var(--success); }
+@media (max-height: 700px) { .data-table td { height: 33px; } }
 </style>

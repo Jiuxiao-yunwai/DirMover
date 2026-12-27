@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import { ref } from "vue";
+import PathCell from "./PathCell.vue";
+import AppIcon from "@/components/base/AppIcon.vue";
 import BaseContextMenu from "@/components/base/BaseContextMenu.vue";
 import EmptyState from "@/components/base/EmptyState.vue";
 import type { LinkRow } from "@/types/domain";
@@ -36,7 +38,7 @@ const invokeMenu = (action: "open" | "copy"): void => {
 <template>
   <div class="table-shell">
     <div v-if="rows.length" class="table-scroll">
-      <table>
+      <table class="data-table">
         <thead>
           <tr>
             <th class="kind-column">类型</th>
@@ -58,11 +60,13 @@ const invokeMenu = (action: "open" | "copy"): void => {
             @contextmenu="showMenu($event, row)"
             @keydown.enter="$emit('open', row)"
           >
-            <td>{{ row.kind }}</td>
-            <td :title="row.path">{{ row.path }}</td>
-            <td :title="row.target">{{ row.target }}</td>
-            <td :class="{ valid: row.state === '有效', invalid: row.state !== '有效' }">
-              {{ row.state }}
+            <td><span class="kind"><AppIcon name="links" :size="16" />{{ row.kind }}</span></td>
+            <PathCell :path="row.path" />
+            <PathCell :path="row.target" />
+            <td>
+              <span class="badge" :class="row.state === '有效' ? 'good' : 'bad'">
+                <AppIcon :name="row.state === '有效' ? 'check' : 'warning'" :size="13" />{{ row.state }}
+              </span>
             </td>
             <td>{{ formatDate(row.detectedAtUtc) }}</td>
           </tr>
@@ -92,68 +96,13 @@ const invokeMenu = (action: "open" | "copy"): void => {
 </template>
 
 <style scoped>
-.table-shell,
-.table-scroll {
-  min-height: 0;
-  height: 100%;
-}
-
-.table-scroll {
-  overflow: auto;
-}
-
-table {
-  width: 100%;
-  border-collapse: separate;
-  border-spacing: 0;
-  table-layout: fixed;
-}
-
-th {
-  position: sticky;
-  top: 0;
-  height: 34px;
-  padding: 0 var(--space-3);
-  border-bottom: 1px solid var(--border-subtle);
-  color: var(--text-secondary);
-  background: var(--surface-secondary);
-  font-size: var(--font-size-small);
-  font-weight: 600;
-  text-align: left;
-}
-
-td {
-  height: 34px;
-  padding: 0 var(--space-3);
-  overflow: hidden;
-  border-bottom: 1px solid var(--border-subtle);
-  color: var(--text-secondary);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-tr:hover {
-  background: var(--surface-hover);
-}
-
-tr.selected {
-  background: var(--surface-selected);
-}
-
-.kind-column,
-.state-column {
-  width: 104px;
-}
-
-.time-column {
-  width: 154px;
-}
-
-.valid {
-  color: var(--success);
-}
-
-.invalid {
-  color: var(--danger);
-}
+.table-shell, .table-scroll { height: 100%; min-height: 0; }
+.table-scroll { overflow: auto; }
+.kind-column { width: 122px; }
+.state-column { width: 100px; }
+.time-column { width: 158px; }
+.kind { display: inline-flex; align-items: center; gap: 7px; }
+.kind svg { color: var(--accent); }
+.data-table td { height: 54px; }
+.data-table td:last-child { font-size: 12px; }
 </style>

@@ -21,6 +21,10 @@ pub mod stage {
     pub const RESTORING: &str = "Restoring";
     pub const RESTORE_CLEANUP_PENDING: &str = "RestoreCleanupPending";
     pub const RESTORED: &str = "Restored";
+    pub const RELOCATING: &str = "Relocating";
+    pub const RELOCATION_SWITCH: &str = "RelocationSwitch";
+    pub const RELOCATION_VERIFIED: &str = "RelocationVerified";
+    pub const REBINDING: &str = "Rebinding";
 
     /// Stages that may need recovery intervention
     #[allow(dead_code)]
@@ -33,7 +37,18 @@ pub mod stage {
         ROLLBACK_FAILED,
         RESTORING,
         RESTORE_CLEANUP_PENDING,
+        RELOCATING,
+        RELOCATION_SWITCH,
+        RELOCATION_VERIFIED,
+        REBINDING,
     ];
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "PascalCase")]
+pub struct Relocation {
+    pub path: String,
+    pub identity: Option<(u64, u64)>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -45,6 +60,9 @@ pub struct MoveRecord {
     #[serde(default)]
     pub backup_path: Option<String>,
     pub created_at_utc: DateTime<Utc>,
+    // Relocation changes the backup identity, but the junction stays on its original volume.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_volume_serial: Option<u64>,
     #[serde(default)]
     pub source_identity: Option<(u64, u64)>,
     #[serde(default)]
@@ -53,6 +71,10 @@ pub struct MoveRecord {
     pub destination_volume_serial: Option<u64>,
     #[serde(default)]
     pub final_sync_attempts: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relocation: Option<Relocation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rebinding: Option<Relocation>,
     #[serde(default)]
     pub stage: String,
 }
@@ -67,6 +89,7 @@ pub struct MoveRow {
     pub created_at_utc: DateTime<Utc>,
     pub stage: String,
     pub recovery_available: bool,
+    pub repair_label: Option<&'static str>,
 }
 
 #[cfg(test)]

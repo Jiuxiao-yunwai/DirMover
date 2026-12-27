@@ -1,15 +1,16 @@
 // @vitest-environment jsdom
 
-import { flushPromises, shallowMount, type VueWrapper } from "@vue/test-utils";
+import { flushPromises, mount, shallowMount, type VueWrapper } from "@vue/test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import SpaceAnalysisView from "./SpaceAnalysisView.vue";
 import FolderTable from "@/components/business/FolderTable.vue";
 import MigrationDestinationDialog from "@/components/business/MigrationDestinationDialog.vue";
+import MigrationEstimate from "@/components/business/MigrationEstimate.vue";
 import type { BootstrapData, FolderRow, ScanPage, ScanQuery, TaskDescriptor, TaskEvent } from "@/types/domain";
 
 const mocks = vi.hoisted(() => ({
   preview: vi.fn(), scanPage: vi.fn(), startScan: vi.fn(), planMigration: vi.fn(),
-  startMigrations: vi.fn(),
+  startMigrations: vi.fn(), folderUsageHistory: vi.fn(),
 }));
 vi.mock("@/services/api", () => ({ api: mocks }));
 vi.mock("@tauri-apps/api/window", () => ({ getCurrentWindow: () => ({ close: vi.fn() }) }));
@@ -74,6 +75,68 @@ async function clickPage(wrapper: VueWrapper, label: string) {
   await flushPromises();
 }
 
+it("shows current-directory history from the summary and path menu even with no child rows", async () => {
+  mocks.preview.mockResolvedValue([]);
+  mocks.folderUsageHistory.mockResolvedValue([
+    { createdAtUtc: "2026-12-01T12:00:00Z", allocatedBytes: 1024 },
+    { createdAtUtc: "2026-12-02T12:00:00Z", allocatedBytes: 3072 },
+  ]);
+  const wrapper = mount(SpaceAnalysisView, {
+    props: { bootstrap: { ...bootstrap, startupScanRoot: null, isAdministrator: false } },
+    global: { stubs: { teleport: true } },
+  });
+  mounted = wrapper;
+  await flushPromises();
+  await wrapper.get('button[aria-label="查看当前目录占用曲线"]').trigger("click");
+  await flushPromises();
+  expect(mocks.folderUsageHistory).toHaveBeenCalledWith(root);
+  expect(wrapper.get('[role="dialog"]').text()).toContain(root);
+  expect(wrapper.get('[role="dialog"]').text()).toContain("+2.00 KB");
+  await wrapper.get('button[aria-label="关闭"]').trigger("click");
+  await wrapper.get('input[aria-label="当前分析目录"]').trigger("contextmenu");
+  await wrapper.get('[role="menuitem"]').trigger("click");
+  await flushPromises();
+  expect(wrapper.find('[role="menu"]').exists()).toBe(false);
+  expect(mocks.folderUsageHistory.mock.calls).toEqual([[root], [root]]);
+  expect(mocks.startScan).not.toHaveBeenCalled();
+});
+
+it("opens the right-clicked folder's curve without scanning or changing migration selections", async () => {
+  mocks.preview.mockResolvedValue(allRows.slice(0, 2).map(row => ({ ...row, measured: false })));
+  mocks.folderUsageHistory.mockResolvedValue([
+    { createdAtUtc: "2026-12-01T00:00:00Z", allocatedBytes: 1024 },
+    { createdAtUtc: "2026-12-03T00:00:00Z", allocatedBytes: 1536 },
+  ]);
+  const wrapper = mount(SpaceAnalysisView, {
+    props: { bootstrap: { ...bootstrap, startupScanRoot: null, isAdministrator: false } },
+    global: { stubs: { teleport: true } },
+  });
+  mounted = wrapper;
+  await flushPromises();
+  const rows = wrapper.findAll("tbody tr");
+  await rows[0]!.trigger("click");
+  expect(wrapper.get(".selection").text()).toBe("已选 1 项");
+  await rows[1]!.trigger("contextmenu", { clientX: 100, clientY: window.innerHeight - 1 });
+  const item = wrapper.findAll('[role="menuitem"]').find(item => item.text() === "查看占用曲线");
+  expect(item).toBeDefined();
+  await item!.trigger("click");
+  await flushPromises();
+  expect(wrapper.find('[role="menu"]').exists()).toBe(false);
+  expect(mocks.folderUsageHistory).toHaveBeenCalledWith(allRows[1].fullPath);
+  expect(mocks.startScan).not.toHaveBeenCalled();
+  expect(wrapper.getComponent(FolderTable).props("selectedPaths")).toEqual([allRows[0].fullPath]);
+  const dialog = wrapper.get('[role="dialog"]');
+  expect(dialog.text()).toContain(allRows[1].fullPath);
+  expect(dialog.text()).toContain("+512 B");
+  expect(dialog.get("time").attributes("datetime")).toBe("2026-12-03T00:00:00Z");
+  await dialog.get('[role="slider"]').trigger("keydown", { key: "ArrowLeft" });
+  expect(dialog.get("time").attributes("datetime")).toBe("2026-12-01T00:00:00Z");
+  await dialog.get('button[aria-label="下一次扫描"]').trigger("click");
+  expect(dialog.get("time").attributes("datetime")).toBe("2026-12-03T00:00:00Z");
+  await dialog.get('button[aria-label="关闭"]').trigger("click");
+  expect(wrapper.find('[role="dialog"]').exists()).toBe(false);
+});
+
 describe("SpaceAnalysisView pagination", () => {
   it("copies the selected failure with an agent prompt and offers manual copy on failure", async () => {
     const wrapper = shallowMount(SpaceAnalysisView, {
@@ -96,6 +159,9 @@ describe("SpaceAnalysisView pagination", () => {
       await wrapper.findAll("button").find((button) => button.text().includes(label))!.trigger("click");
       await flushPromises();
     };
+    expect(wrapper.findAll("button").find(button => button.text().includes("加入后台队列"))?.attributes("disabled")).toBeDefined();
+    wrapper.getComponent(MigrationEstimate).vm.$emit("ready", true);
+    await flushPromises();
     await click("加入后台队列");
     await click("错误详情");
     const writeText = vi.fn().mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error("denied"));
@@ -169,6 +235,7 @@ describe("SpaceAnalysisView pagination", () => {
     expect(table.props("rows")).toHaveLength(101);
     expect(table.props("selectedPaths")).toEqual([allRows[0].fullPath, allRows[500].fullPath]);
     const migrate = wrapper.findAll("button").find((button) => button.text().includes("迁移选中项"))!;
+    expect(wrapper.get(".selection").text()).toBe("已选 2 项 · 实际占用 500 B");
     expect(migrate.text()).toContain("2");
     await migrate.trigger("click");
     await flushPromises();

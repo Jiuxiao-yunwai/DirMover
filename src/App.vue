@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef } from "vue";
+import appIcon from "../src-tauri/icons/app-icon.svg";
 import BaseButton from "@/components/base/BaseButton.vue";
 import BaseProgress from "@/components/base/BaseProgress.vue";
 import AppLayout, { type ViewKey } from "@/layouts/AppLayout.vue";
@@ -96,7 +97,7 @@ function suppressNativeContextMenu(event: MouseEvent): void {
 
 <template>
   <div v-if="loading" class="startup">
-    <div class="startup-mark">D</div>
+    <img :src="appIcon" width="48" height="48" alt="" />
     <strong>正在启动 DirMover</strong>
     <BaseProgress indeterminate />
   </div>
@@ -134,6 +135,7 @@ function suppressNativeContextMenu(event: MouseEvent): void {
         :bootstrap="bootstrap"
         @status="status = $event"
         @busy="setViewBusy('moves', $event)"
+        @checked="bootstrap = { ...bootstrap, moves: $event }"
         @refresh-data="filesystemChanged"
         @notify="notify"
       />

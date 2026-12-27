@@ -4,10 +4,14 @@ import type {
   AppSettings,
   BootstrapData,
   FolderRow,
+  FileUsage,
+  FolderUsagePoint,
   LinkRow,
   MigrationPlan,
   MigrationRequest,
   MoveRow,
+  RepairPreview,
+  RepairRequest,
   ScanPage,
   ScanQuery,
   SpaceEstimate,
@@ -46,6 +50,10 @@ export const api = {
     return invokeCommand("query_scan_result", { resultId, query });
   },
 
+  folderUsageHistory(path: string): Promise<FolderUsagePoint[]> {
+    return invokeCommand("folder_usage_history", { path });
+  },
+
   detectLinks(root: string): Promise<LinkRow[]> {
     return invokeCommand("detect_links", { root });
   },
@@ -57,8 +65,16 @@ export const api = {
     return invokeCommand("plan_migration", { source, customRoot });
   },
 
-  estimateMigration(request: MigrationRequest): Promise<SpaceEstimate> {
-    return invokeCommand("estimate_migration", { request });
+  estimateMigration(request: MigrationRequest, recordId?: string): Promise<SpaceEstimate> {
+    return invokeCommand("estimate_migration", { request, recordId: recordId ?? null });
+  },
+
+  detectFileUsage(path: string): Promise<FileUsage> {
+    return invokeCommand("detect_file_usage", { path });
+  },
+
+  startRelocation(recordId: string, request: MigrationRequest, onEvent: (event: TaskEvent) => void): Promise<TaskDescriptor> {
+    return startTask("start_relocation", { recordId, ...request }, onEvent);
   },
 
   startMigration(
@@ -97,6 +113,18 @@ export const api = {
 
   recoverMove(recordId: string): Promise<string> {
     return invokeCommand("recover_move", { recordId });
+  },
+
+  inspectMove(recordId: string, candidate: string | null = null): Promise<RepairPreview> {
+    return invokeCommand("inspect_move", { recordId, candidate });
+  },
+
+  repairMove(request: RepairRequest): Promise<string> {
+    return invokeCommand("repair_move", { request });
+  },
+
+  archivedMoves(): Promise<MoveRow[]> {
+    return invokeCommand("archived_moves");
   },
 
   measureMove(recordId: string): Promise<number> {

@@ -48,6 +48,38 @@ export type MoveRow = {
   createdAtUtc: string;
   stage: string;
   recoveryAvailable: boolean;
+  repairLabel: string | null;
+};
+
+export type RepairAction = "relink" | "keepDestination" | "replaceLink" | "archive" | "disconnect" | "locate";
+type RepairEntry = "missing" | { junction: string } | { directory: string };
+type DirectoryInfo = {
+  files: number;
+  bytes: number;
+  skipped: number;
+  modified: string;
+  marker: string;
+};
+export type RepairPreview = {
+  check: {
+    source: string;
+    destination: string;
+    original: RepairEntry;
+    target: RepairEntry;
+    candidate: string | null;
+    differentVolume: boolean;
+    preserved: string | null;
+  };
+  status: string;
+  actions: RepairAction[];
+  originalInfo: DirectoryInfo | null;
+  targetInfo: DirectoryInfo | null;
+};
+export type RepairRequest = {
+  recordId: string;
+  action: RepairAction | "unarchive";
+  expected?: RepairPreview["check"];
+  confirmVolume?: boolean;
 };
 
 export type FolderRow = {
@@ -63,6 +95,11 @@ export type FolderRow = {
   note: string;
   measured: boolean;
   changeBytes?: number | null;
+};
+
+export type FolderUsagePoint = {
+  createdAtUtc: string;
+  allocatedBytes: number;
 };
 
 export type BootstrapData = {
@@ -110,6 +147,13 @@ export type SpaceEstimate = {
   target: DriveInfo;
   releasedBytes: number;
   requiredBytes: number;
+  reserveBytes: number;
+};
+
+export type FileUsage = {
+  processes: { name: string; pid: number }[];
+  files: number;
+  skipped: number;
 };
 
 export type ScanQuery = {

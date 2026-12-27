@@ -23,9 +23,8 @@ pub struct RobocopyResult {
 
 impl RobocopyResult {
     /// Exit code < 8: no fatal errors (0-7 are acceptable for first copy).
-    #[allow(dead_code)]
     pub fn is_success(self) -> bool {
-        self.exit_code < 8
+        (0..8).contains(&self.exit_code)
     }
 
     /// Exit code strictly 0: no copies, no extras, no mismatches, full convergence.
@@ -52,6 +51,7 @@ pub fn run_initial_copy(
     destination: &Path,
     cancellation: &CancellationFlag,
     trace: &OperationTrace,
+    keep_markers: bool,
 ) -> AppResult<RobocopyResult> {
     run_robocopy(
         source,
@@ -72,6 +72,7 @@ pub fn run_initial_copy(
         ],
         cancellation,
         trace,
+        keep_markers,
     )
 }
 
@@ -86,6 +87,7 @@ pub fn run_mirror_sync(
     destination: &Path,
     cancellation: &CancellationFlag,
     trace: &OperationTrace,
+    keep_markers: bool,
 ) -> AppResult<RobocopyResult> {
     run_robocopy(
         backup,
@@ -108,6 +110,7 @@ pub fn run_mirror_sync(
         ],
         cancellation,
         trace,
+        keep_markers,
     )
 }
 
@@ -119,6 +122,7 @@ pub fn run_dry_run_verify(
     destination: &Path,
     cancellation: &CancellationFlag,
     trace: &OperationTrace,
+    keep_markers: bool,
 ) -> AppResult<RobocopyResult> {
     run_robocopy(
         backup,
@@ -141,6 +145,7 @@ pub fn run_dry_run_verify(
         ],
         cancellation,
         trace,
+        keep_markers,
     )
 }
 
@@ -153,6 +158,7 @@ fn run_robocopy(
     extra: &[&str],
     cancellation: &CancellationFlag,
     trace: &OperationTrace,
+    keep_markers: bool,
 ) -> AppResult<RobocopyResult> {
     #[cfg(windows)]
     {
@@ -161,10 +167,32 @@ fn run_robocopy(
 
         cancellation.check()?;
         let started = Instant::now();
-        let spawned = Command::new("robocopy.exe")
-            .arg(source)
-            .arg(destination)
-            .args(extra)
+        let mut command = Command::new("robocopy.exe");
+        // Non-elevated integration tests cannot copy the audit ACL. Production always uses /COPYALL.
+        #[cfg(test)]
+        let extra = if crate::platform::is_administrator() {
+            extra.to_vec()
+        } else {
+            extra
+                .iter()
+                .filter_map(|arg| match *arg {
+                    "/COPYALL" => Some("/COPY:DAT"),
+                    "/SECFIX" => None,
+                    other => Some(other),
+                })
+                .collect()
+        };
+        #[cfg(test)]
+        let extra = extra.as_slice();
+        command.arg(source).arg(destination).args(extra);
+        if keep_markers {
+            // Only the two ownership markers are excluded, never same-named files deeper down.
+            command
+                .arg("/XF")
+                .arg(source.join(super::migration::MIGRATION_MARKER_FILE_NAME))
+                .arg(destination.join(super::migration::MIGRATION_MARKER_FILE_NAME));
+        }
+        let spawned = command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -343,6 +371,7 @@ mod tests {
             &args,
             &CancellationFlag::new(),
             &trace,
+            false,
         )
         .unwrap();
         assert!(
@@ -361,6 +390,7 @@ mod tests {
             &args,
             &CancellationFlag::new(),
             &trace,
+            false,
         )
         .unwrap();
         assert!(!result.is_success());

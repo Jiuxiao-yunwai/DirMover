@@ -279,12 +279,7 @@ fn measure_targets(
                 phase: "migration-size".into(),
                 message: format!("正在统计已迁移目录的逻辑占用：{}", target.display()),
             });
-            let stats = measure_with(
-                target,
-                cancellation,
-                Some(migration::MIGRATION_MARKER_FILE_NAME),
-                |entry| Ok(classify_entry(&entry.metadata()?, || 0)),
-            );
+            let stats = measure_data(target, cancellation);
             cancellation.check()?;
             Ok(stats)
         })
@@ -354,6 +349,7 @@ fn scan_children_with_probe(
                     root_bytes: mft.root_logical_bytes,
                     root_allocated_bytes: mft.root_allocated_bytes,
                     root_files: mft.root_files,
+                    root_errors: 0,
                     engine: "NTFS MFT".to_string(),
                     created_at_utc: Utc::now(),
                 });
@@ -432,12 +428,65 @@ fn has_small_tree(
     Ok(started.elapsed() < time_limit)
 }
 
+#[derive(serde::Serialize)]
+pub struct FileUsage {
+    pub processes: Vec<platform::restart_manager::FileUser>,
+    pub files: u64,
+    pub skipped: u64,
+}
+
+pub fn file_usage(root: &Path) -> AppResult<FileUsage> {
+    validate_directory(root)?;
+    if !root.is_absolute() || platform::is_reparse_point(root)? || root.parent().is_none() {
+        return Err(AppError::InvalidInput("请选择普通文件夹检测占用。".into()));
+    }
+    let mut session = platform::restart_manager::Session::start()?;
+    let flag = CancellationFlag::new();
+    let mut failure = None;
+    let mut files = 0;
+    let stats = measure_with(root, &flag, None, |entry| {
+        let item = classify_entry(&entry.metadata()?, || 0);
+        if let MeasureEntry::File { is_link: false, .. } = item {
+            if let Err(error) = session.register(&entry.path()) {
+                failure = Some(error);
+                flag.cancel();
+            } else {
+                files += 1;
+            }
+        }
+        Ok(item)
+    });
+    if let Some(error) = failure {
+        return Err(error);
+    }
+    Ok(FileUsage {
+        processes: if files == 0 {
+            Vec::new()
+        } else {
+            session.users()?
+        },
+        files,
+        skipped: stats.links + stats.errors,
+    })
+}
+
 /// Estimate source allocation and target cluster usage in a single walk.
 pub fn estimate_space(root: &Path, target_unit: u64) -> AppResult<(u64, u64)> {
     let mut target_bytes = 0_u64;
+    let mut unreadable = None;
     let stats = measure_with(root, &CancellationFlag::new(), None, |entry| {
         let item = measure_cached_entry(entry)?;
-        if let MeasureEntry::File { bytes, .. } = item {
+        if let MeasureEntry::File {
+            bytes,
+            is_link: false,
+            ..
+        } = item
+        {
+            // Readable metadata alone does not mean Robocopy can open a locked file.
+            if let Err(error) = fs::File::open(entry.path()) {
+                unreadable.get_or_insert_with(|| format!("{}：{error}", entry.path().display()));
+                return Err(error.into());
+            }
             target_bytes = target_bytes
                 .saturating_add(bytes.div_ceil(target_unit).saturating_mul(target_unit));
         }
@@ -445,8 +494,11 @@ pub fn estimate_space(root: &Path, target_unit: u64) -> AppResult<(u64, u64)> {
     });
     if stats.errors > 0 || stats.links > 0 {
         return Err(AppError::Conflict(format!(
-            "{} 含链接或不可读项目，无法完整估算。",
-            root.display()
+            "{} 内有 {} 个链接、{} 项无法读取，无法安全迁移。{}",
+            root.display(),
+            stats.links,
+            stats.errors,
+            unreadable.unwrap_or_default()
         )));
     }
     Ok((stats.allocated_bytes, target_bytes))
@@ -478,6 +530,15 @@ pub fn measure_for_volume(
         links: stats.links,
         errors: stats.errors,
     }
+}
+
+pub(super) fn measure_data(root: &Path, cancellation: &CancellationFlag) -> FolderStats {
+    measure_with(
+        root,
+        cancellation,
+        Some(migration::MIGRATION_MARKER_FILE_NAME),
+        |entry| Ok(classify_entry(&entry.metadata()?, || 0)),
+    )
 }
 
 fn measure_with(

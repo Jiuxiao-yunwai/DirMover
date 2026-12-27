@@ -3,7 +3,7 @@ use crate::{
     models::{
         MigrationRequest, MoveRow, ScanProgress, TaskDescriptor, TaskEvent, TaskKind, TaskState,
     },
-    services::migration,
+    services::migration::{self, repair},
     state::AppState,
     tasks::ProgressThrottle,
 };
@@ -23,30 +23,48 @@ pub struct SpaceEstimate {
     target: crate::models::DriveInfo,
     released_bytes: u64,
     required_bytes: u64,
+    reserve_bytes: u64,
 }
 
 #[tauri::command]
 pub async fn estimate_migration(
     request: MigrationRequest,
+    record_id: Option<Uuid>,
     state: State<'_, AppState>,
 ) -> AppResult<SpaceEstimate> {
     let storage = state.storage().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let source = Path::new(&request.source);
         let target = Path::new(&request.destination);
-        migration::validate_move(&storage, source, target)?;
+        if let Some(id) = record_id {
+            migration::validate_relocation(&storage, id, source, target)?;
+        } else {
+            migration::validate_move(&storage, source, target)?;
+        }
         let unit = crate::platform::allocation_unit(target)?;
         let (released_bytes, required_bytes) =
             crate::services::scanner::estimate_space(source, unit)?;
+        let target_drive = crate::platform::drive_info(target)?;
+        migration::check_capacity(&target_drive.root, target_drive.free_bytes, required_bytes)?;
         Ok(SpaceEstimate {
             source: crate::platform::drive_info(source)?,
-            target: crate::platform::drive_info(target)?,
+            target: target_drive,
             released_bytes,
             required_bytes,
+            reserve_bytes: migration::RESERVED_FREE_SPACE,
         })
     })
     .await
     .map_err(|error| AppError::Task(format!("空间估算异常结束：{error}")))?
+}
+
+#[tauri::command]
+pub async fn detect_file_usage(path: String) -> AppResult<crate::services::scanner::FileUsage> {
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::services::scanner::file_usage(Path::new(&path))
+    })
+    .await
+    .map_err(|error| AppError::Task(format!("文件占用检测异常结束：{error}")))?
 }
 
 #[tauri::command]
@@ -88,7 +106,24 @@ pub fn start_migration(
     on_event: Channel<TaskEvent>,
     state: State<'_, AppState>,
 ) -> AppResult<TaskDescriptor> {
-    enqueue_migration(source, destination, on_event, state.inner())
+    enqueue_migration(source, destination, None, on_event, state.inner())
+}
+
+#[tauri::command]
+pub fn start_relocation(
+    record_id: Uuid,
+    source: String,
+    destination: String,
+    on_event: Channel<TaskEvent>,
+    state: State<'_, AppState>,
+) -> AppResult<TaskDescriptor> {
+    enqueue_migration(
+        source,
+        destination,
+        Some(record_id),
+        on_event,
+        state.inner(),
+    )
 }
 
 #[tauri::command]
@@ -167,6 +202,7 @@ pub async fn start_migrations(
             enqueue_migration(
                 request.source,
                 request.destination,
+                None,
                 on_event.clone(),
                 state.inner(),
             )
@@ -177,6 +213,7 @@ pub async fn start_migrations(
 fn enqueue_migration(
     source: String,
     destination: String,
+    record_id: Option<Uuid>,
     on_event: Channel<TaskEvent>,
     state: &AppState,
 ) -> AppResult<TaskDescriptor> {
@@ -236,13 +273,24 @@ fn enqueue_migration(
                 }
             }
             let progress = progress_emitter(state.clone(), task_id, on_event.clone());
-            let result = migration::move_directory(
-                state.storage(),
-                Path::new(&source),
-                Path::new(&destination),
-                &cancellation,
-                &progress,
-            );
+            let result = if let Some(id) = record_id {
+                migration::relocate_directory(
+                    state.storage(),
+                    id,
+                    Path::new(&source),
+                    Path::new(&destination),
+                    &cancellation,
+                    &progress,
+                )
+            } else {
+                migration::move_directory(
+                    state.storage(),
+                    Path::new(&source),
+                    Path::new(&destination),
+                    &cancellation,
+                    &progress,
+                )
+            };
             let _ = state.clear_scans();
             match result {
                 Ok(outcome) => {
@@ -377,13 +425,53 @@ pub fn start_restore(
 
 #[tauri::command]
 pub async fn recover_move(record_id: Uuid, state: State<'_, AppState>) -> AppResult<String> {
+    queued_change(state, move |storage| {
+        migration::recover_interrupted(storage, record_id)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn inspect_move(
+    record_id: Uuid,
+    candidate: Option<String>,
+    state: State<'_, AppState>,
+) -> AppResult<repair::Preview> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        repair::preview(state.storage(), record_id, candidate)
+    })
+    .await
+    .map_err(|error| AppError::Task(format!("检查异常结束：{error}")))?
+}
+
+#[tauri::command]
+pub async fn archived_moves(state: State<'_, AppState>) -> AppResult<Vec<MoveRow>> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || repair::archived(state.storage()))
+        .await
+        .map_err(|error| AppError::Task(format!("读取归档异常结束：{error}")))?
+}
+
+#[tauri::command]
+pub async fn repair_move(
+    request: repair::Request,
+    state: State<'_, AppState>,
+) -> AppResult<String> {
+    queued_change(state, move |storage| repair::execute(storage, request)).await
+}
+
+async fn queued_change(
+    state: State<'_, AppState>,
+    change: impl FnOnce(&crate::storage::Storage) -> AppResult<String> + Send + 'static,
+) -> AppResult<String> {
     let queue = state.migration_queue();
     let (ticket, _) = queue.reserve()?;
     let state = state.inner().clone();
     let turn = queue.wait_turn(ticket).await?;
     tauri::async_runtime::spawn_blocking(move || {
         let _turn = turn;
-        let result = migration::recover_interrupted(state.storage(), record_id);
+        let result = change(state.storage());
         state.clear_scans()?;
         result
     })

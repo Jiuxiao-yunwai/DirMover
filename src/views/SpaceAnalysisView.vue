@@ -1,10 +1,13 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, shallowReactive, shallowRef, watch } from "vue";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import AppIcon from "@/components/base/AppIcon.vue";
 import BaseButton from "@/components/base/BaseButton.vue";
+import BaseContextMenu from "@/components/base/BaseContextMenu.vue";
 import BaseDialog from "@/components/base/BaseDialog.vue";
 import TaskProgress from "@/components/business/TaskProgress.vue";
 import FolderTable from "@/components/business/FolderTable.vue";
+import FolderUsageDialog from "@/components/business/FolderUsageDialog.vue";
 import MigrationEstimate from "@/components/business/MigrationEstimate.vue";
 import MigrationDestinationDialog from "@/components/business/MigrationDestinationDialog.vue";
 import { api } from "@/services/api";
@@ -42,6 +45,19 @@ const emit = defineEmits<{
 
 const root = ref(props.bootstrap.startupScanRoot ?? props.bootstrap.defaultScanRoot);
 const rows = shallowRef<FolderRow[]>([]);
+const historyPath = ref("");
+const rootMenu = ref({ open: false, x: 0, y: 0 });
+const showRootMenu = (event: MouseEvent): void => {
+  rootMenu.value = {
+    open: true,
+    x: Math.min(event.clientX, window.innerWidth - 205),
+    y: Math.min(event.clientY, window.innerHeight - 50),
+  };
+};
+const openRootHistory = (): void => {
+  rootMenu.value.open = false;
+  historyPath.value = root.value;
+};
 const selectedPaths = ref<string[]>([]);
 const selectedRowCache = shallowReactive(new Map<string, FolderRow>());
 const previewPage = ref(1);
@@ -122,6 +138,7 @@ const managedPlans = shallowRef<MigrationPlan[]>([]);
 const customPlans = shallowRef<MigrationPlan[]>([]);
 const pendingPlans = shallowRef<MigrationPlan[]>([]);
 const confirmMigrationOpen = ref(false);
+const preflightPassed = ref(false);
 const scanCache = createScanSessionCache();
 
 const isScanBusy = computed(
@@ -139,8 +156,10 @@ const pageCount = computed(() => Math.max(1, Math.ceil(folderCount.value / pageS
 const visibleRows = computed(() => scanPage.value
   ? rows.value
   : filteredPreview.value.slice((previewPage.value - 1) * pageSize, previewPage.value * pageSize));
-const totalLogical = computed(() => scanPage.value ? formatBytes(scanPage.value.totalBytes) : "未扫描");
-const totalAllocated = computed(() => scanPage.value ? formatBytes(scanPage.value.totalAllocatedBytes) : "未扫描");
+const selectionSize = computed(() => {
+  if (!selectedRows.value.length || !selectedRows.value.every(row => row.measured && !row.errorCount && !row.isLink)) return null;
+  return formatBytes(selectedRows.value.reduce((bytes, row) => bytes + row.allocatedBytes, 0));
+});
 watch(() => props.dataRevision, () => {
   scanCache.clear();
   if (scanPage.value && props.bootstrap.isAdministrator) {
@@ -462,14 +481,16 @@ const chooseCustomDestination = async (): Promise<void> => {
 };
 
 const confirmMigration = (plans: MigrationPlan[]): void => {
+  preflightPassed.value = false;
   pendingPlans.value = plans;
   confirmMigrationOpen.value = true;
 };
 
 const executeMigration = async (): Promise<void> => {
   const plans = pendingPlans.value;
-  if (submittingMigration.value || !plans.length || plans.some((plan) => !plan.destination)) return;
+  if (!preflightPassed.value || submittingMigration.value || !plans.length || plans.some((plan) => !plan.destination)) return;
   submittingMigration.value = true;
+  preflightPassed.value = false;
   try {
     const tasks = await api.startMigrations(
       plans.map((plan) => ({ source: plan.source, destination: plan.destination! })),
@@ -596,10 +617,21 @@ const notifyError = (error: unknown): void => {
   <section class="view">
     <header class="page-header">
       <h1>空间分析</h1>
+      <div class="view-actions">
+        <BaseButton icon="chart" aria-label="查看当前目录占用曲线" title="查看当前目录占用曲线" @click="openRootHistory">查看曲线</BaseButton>
+        <BaseButton
+          variant="primary" icon="moves"
+          :loading="planningMigration"
+          :disabled="isScanBusy || scanRefreshPending || planningMigration || selectedRows.length === 0"
+          @click="prepareMigration"
+        >
+          迁移选中项（{{ selectedRows.length }}）
+        </BaseButton>
+      </div>
     </header>
 
     <div class="toolbar">
-      <select :value="currentPreset" :disabled="isScanBusy" @change="changePreset">
+      <select aria-label="常用位置" :value="currentPreset" :disabled="isScanBusy" @change="changePreset">
         <option
           v-for="preset in sortedPresets"
           :key="preset.key"
@@ -617,6 +649,8 @@ const notifyError = (error: unknown): void => {
           :title="root"
           readonly
           aria-label="当前分析目录"
+          data-app-context-menu
+          @contextmenu.prevent="showRootMenu"
         />
         <button
           type="button"
@@ -625,21 +659,17 @@ const notifyError = (error: unknown): void => {
           :disabled="isScanBusy"
           @click="chooseRoot"
         >
-          <svg viewBox="0 0 20 20" aria-hidden="true">
-            <path
-              d="M2.75 5.25A1.75 1.75 0 0 1 4.5 3.5h3.1l1.45 1.6h6.45a1.75 1.75 0 0 1 1.75 1.75v7.4A1.75 1.75 0 0 1 15.5 16H4.5a1.75 1.75 0 0 1-1.75-1.75v-9Z"
-            />
-          </svg>
+          <AppIcon name="folder" :size="18" />
         </button>
       </div>
       <BaseButton
-        variant="primary"
+        variant="primary" icon="scan"
         :disabled="isScanBusy || scanRefreshPending"
         @click="requestScan(false)"
       >
         扫描
       </BaseButton>
-      <BaseButton :disabled="isScanBusy || scanRefreshPending" @click="requestScan(true)">
+      <BaseButton icon="refresh" :disabled="isScanBusy || scanRefreshPending" @click="requestScan(true)">
         重新扫描
       </BaseButton>
       <BaseButton
@@ -648,14 +678,6 @@ const notifyError = (error: unknown): void => {
         @click="cancelScan"
       >
         {{ scanTask.cancelRequested ? "正在停止" : "停止" }}
-      </BaseButton>
-      <BaseButton
-        variant="primary"
-        :loading="planningMigration"
-        :disabled="isScanBusy || scanRefreshPending || planningMigration || selectedRows.length === 0"
-        @click="prepareMigration"
-      >
-        迁移选中项（{{ selectedRows.length }}）
       </BaseButton>
     </div>
 
@@ -712,41 +734,50 @@ const notifyError = (error: unknown): void => {
       </section>
     </div>
 
-    <div class="summary-strip">
+    <div class="summary-strip panel" :class="{ preview: !scanPage }">
       <div>
+        <span class="metric-icon"><AppIcon name="folder" :size="20" /></span>
         <span>一级文件夹</span>
         <strong>{{ formatInteger(scanPage?.rootItems ?? scanPage?.totalItems ?? rows.length) }}</strong>
       </div>
       <div>
+        <span class="metric-icon violet"><AppIcon name="layers" :size="20" /></span>
         <span>逻辑占用</span>
-        <strong>{{ totalLogical }}</strong>
+        <strong>{{ scanPage ? formatBytes(scanPage.totalBytes) : "—" }}</strong>
+      </div>
+      <div data-app-context-menu @contextmenu.prevent="showRootMenu">
+        <span class="metric-icon teal"><AppIcon name="drive" :size="20" /></span>
+        <span>实际占用</span>
+        <strong>{{ scanPage ? formatBytes(scanPage.totalAllocatedBytes) : "—" }}</strong>
       </div>
       <div>
-        <span>实际占用</span>
-        <strong class="accent">{{ totalAllocated }}</strong>
-      </div>
-      <div v-if="scanPage">
+        <span class="metric-icon gold"><AppIcon name="file" :size="19" /></span>
         <span>文件总数</span>
-        <strong>{{ formatInteger(scanPage.totalFiles) }}</strong>
+        <strong>{{ scanPage ? formatInteger(scanPage.totalFiles) : "—" }}</strong>
       </div>
     </div>
 
-    <section class="content-panel">
+    <section class="content-panel panel">
       <header>
-        <div>
+        <div class="table-title">
           <strong>目录明细</strong>
           <span v-if="search.trim()">匹配 {{ formatInteger(folderCount) }} 项</span>
+          <span v-else-if="scanRefreshPending">等待更新目录大小…</span>
+          <span v-else-if="loadingPreview || loadingPage">正在读取…</span>
+          <span v-else-if="selectedRows.length" class="selection" aria-live="polite">已选 {{ selectedRows.length }} 项{{ selectionSize ? ' · 实际占用 ' + selectionSize : '' }}</span>
+          <span v-else-if="!scanPage && !isScanBusy">扫描后显示占用，也可直接选择文件夹迁移</span>
         </div>
-        <span v-if="scanRefreshPending">等待更新目录大小…</span>
-        <span v-else-if="loadingPreview || loadingPage">正在读取…</span>
-        <input
-          type="search"
-          aria-label="搜索文件夹"
-          placeholder="搜索文件夹"
-          :value="search"
-          :disabled="scanRefreshPending || startingScan || scanTask?.state === 'running' || loadingPreview || (loadingPage && loadingScanResultId !== scanPage?.resultId)"
-          @input="updateSearch"
-        />
+        <label class="search">
+          <AppIcon name="search" :size="16" />
+          <input
+            type="search"
+            aria-label="搜索文件夹"
+            placeholder="搜索文件夹"
+            :value="search"
+            :disabled="scanRefreshPending || startingScan || scanTask?.state === 'running' || loadingPreview || (loadingPage && loadingScanResultId !== scanPage?.resultId)"
+            @input="updateSearch"
+          />
+        </label>
       </header>
       <FolderTable
         :rows="visibleRows"
@@ -759,6 +790,7 @@ const notifyError = (error: unknown): void => {
         @toggle-all="toggleAllVisible"
         @sort="changeSort"
         @open="openFolder"
+        @history="historyPath = $event.fullPath"
         @copy="copyFolder"
       />
       <nav v-if="pageCount > 1" class="folder-pagination" aria-label="目录分页">
@@ -772,6 +804,22 @@ const notifyError = (error: unknown): void => {
       </nav>
     </section>
   </section>
+
+  <BaseContextMenu
+    :open="rootMenu.open"
+    :x="rootMenu.x"
+    :y="rootMenu.y"
+    @close="rootMenu.open = false"
+  >
+    <button type="button" role="menuitem" @click="openRootHistory">查看占用曲线</button>
+  </BaseContextMenu>
+
+  <FolderUsageDialog
+    v-if="historyPath"
+    :key="historyPath + ':' + (scanPage?.resultId ?? '')"
+    :path="historyPath"
+    @close="historyPath = ''"
+  />
 
   <BaseDialog :open="!!failedEntry" title="迁移失败" @close="failedEntry = null">
     <div v-if="failedEntry" class="failure-details">
@@ -814,7 +862,7 @@ const notifyError = (error: unknown): void => {
   >
     <div class="confirmation">
       <p>迁移前请关闭正在使用这些目录的程序和服务。任务将按下列顺序进入后台队列。</p>
-      <MigrationEstimate v-if="confirmMigrationOpen && !submittingMigration" :plans="pendingPlans" />
+      <MigrationEstimate v-if="confirmMigrationOpen && !submittingMigration" :plans="pendingPlans" @ready="preflightPassed = $event" />
       <p v-if="preflight" role="status">正在检查 {{ preflight.index }}/{{ pendingPlans.length }}：{{ preflight.path }}</p>
       <div class="confirmation-list">
         <dl v-for="plan in pendingPlans" :key="plan.source">
@@ -828,7 +876,7 @@ const notifyError = (error: unknown): void => {
     <template #footer>
       <BaseButton v-if="preflight" :disabled="cancellingPreflight" @click="stopPreflight">{{ cancellingPreflight ? "正在取消…" : "取消预检" }}</BaseButton>
       <BaseButton v-else :disabled="submittingMigration" @click="confirmMigrationOpen = false">取消</BaseButton>
-      <BaseButton variant="primary" :loading="submittingMigration" @click="executeMigration">
+      <BaseButton variant="primary" :disabled="!preflightPassed" :loading="submittingMigration" @click="executeMigration">
         加入后台队列（{{ pendingPlans.length }}）
       </BaseButton>
     </template>
@@ -873,50 +921,37 @@ const notifyError = (error: unknown): void => {
   min-width: 0;
   min-height: 0;
   grid-template-rows: auto auto auto auto minmax(0, 1fr);
-  gap: var(--space-3);
-  padding: var(--space-4) var(--space-5);
-}
-
-.page-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  min-height: 52px;
-}
-
-.page-header h1 {
-  font-size: var(--font-size-title);
-  font-weight: 650;
+  row-gap: var(--space-3);
+  padding: 18px var(--space-5) var(--space-4);
 }
 
 .toolbar {
-  display: grid;
-  grid-template-columns: 168px minmax(180px, 1fr) auto auto auto auto;
+  display: flex;
   gap: var(--space-2);
   align-items: center;
+  min-width: 0;
 }
 
-select,
-.path-picker {
+select, .path-picker {
   height: var(--control-height);
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-small);
   color: var(--text-primary);
   background: var(--surface-primary);
+  box-shadow: var(--shadow-panel);
+  font-size: 13px;
 }
 
-select {
-  padding: 0 var(--space-2);
-}
-
+select { width: clamp(145px, 16%, 210px); padding: 0 9px; }
 .path-picker {
-  display: grid;
+  display: flex;
   min-width: 0;
-  grid-template-columns: minmax(0, 1fr) var(--control-height);
+  flex: 1;
   overflow: hidden;
 }
 
 .path-display {
+  flex: 1;
   min-width: 0;
   border: 0;
   outline: 0;
@@ -924,42 +959,22 @@ select {
   padding: 0 var(--space-3);
   color: var(--text-primary);
   background: transparent;
-  text-align: left;
   text-overflow: ellipsis;
-  white-space: nowrap;
 }
-
 .path-picker > button {
   display: grid;
-  width: var(--control-height);
-  height: 100%;
+  width: 40px;
   place-items: center;
   border-left: 1px solid var(--border-subtle);
   color: var(--text-secondary);
   background: var(--surface-secondary);
 }
-
-.path-picker > button:hover:not(:disabled) {
-  color: var(--accent);
-  background: var(--surface-hover);
-}
-
-.path-picker > button:disabled {
-  color: var(--text-disabled);
-}
-
-.path-picker svg {
-  width: 17px;
-  height: 17px;
-  fill: none;
-  stroke: currentColor;
-  stroke-linecap: round;
-  stroke-linejoin: round;
-  stroke-width: 1.5;
-}
-
-.path-picker.disabled {
-  opacity: 0.7;
+.path-picker > button:hover:enabled { color: var(--accent); background: var(--surface-hover); }
+.path-picker > button:focus-visible { outline-offset: -2px; }
+.path-picker.disabled { opacity: 0.72; }
+.path-picker:focus-within, .search:focus-within {
+  border-color: var(--focus-ring);
+  box-shadow: 0 0 0 2px var(--accent-subtle);
 }
 
 .task-progress {
@@ -971,9 +986,8 @@ select {
   background: var(--accent-subtle);
 }
 
-.activity-stack:empty {
-  display: none;
-}
+.activity-stack:empty { display: none; }
+.view:has(.activity-stack:empty) { grid-template-rows: auto auto auto minmax(0, 1fr); }
 
 .activity-stack {
   display: grid;
@@ -1069,7 +1083,7 @@ select {
 
 .queue-paths span {
   color: var(--text-secondary);
-  font-size: 11px;
+  font-size: 12px;
 }
 
 .queue-state {
@@ -1088,7 +1102,7 @@ select {
 .queue-state small {
   overflow: hidden;
   color: var(--text-secondary);
-  font-size: 10px;
+  font-size: 12px;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -1116,79 +1130,87 @@ select {
 }
 
 .summary-strip {
-  display: flex;
-  min-height: 58px;
-  border-block: 1px solid var(--border-subtle);
-  background: var(--surface-primary);
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  align-items: center;
+  min-height: 78px;
 }
-
 .summary-strip > div {
   display: grid;
-  min-width: 155px;
-  align-content: center;
-  padding: 0 var(--space-4);
-  border-right: 1px solid var(--border-subtle);
-}
-
-.summary-strip span {
+  align-items: center;
+  grid-template-columns: auto minmax(0, 1fr);
+  column-gap: 12px;
+  padding-inline: clamp(14px, 1.8vw, 32px);
   color: var(--text-secondary);
-  font-size: 11px;
+  font-size: 12px;
 }
-
-.summary-strip strong {
-  margin-top: 1px;
-  font-size: 16px;
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
-}
-
-.summary-strip .accent {
+.summary-strip > div + div { border-left: 1px solid var(--border-subtle); }
+.metric-icon {
+  display: grid;
+  grid-row: 1 / 3;
+  place-items: center;
+  width: 38px;
+  height: 38px;
+  background: var(--accent-subtle);
   color: var(--accent);
+  border-radius: 10px;
 }
-
+.metric-icon.violet { color: var(--violet); background: var(--violet-subtle); }
+.metric-icon.teal { color: var(--success); background: var(--success-subtle); }
+.metric-icon.gold { color: var(--warning); background: var(--warning-subtle); }
+.summary-strip strong {
+  color: var(--text-primary);
+  font-size: clamp(18px, 1.7vw, 23px);
+  font-weight: 650;
+  line-height: 1.35;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.preview > div:not(:first-child) strong { color: var(--text-disabled); }
 .content-panel {
   display: grid;
-  min-width: 0;
-  min-height: 0;
-  grid-template-rows: 42px minmax(0, 1fr);
-  overflow: hidden;
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-medium);
-  background: var(--surface-primary);
+  grid-template-rows: auto minmax(0, 1fr);
 }
-
-.content-panel > header {
+.content-panel > header, .table-title, .search {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  padding: 0 var(--space-3);
-  border-bottom: 1px solid var(--border-subtle);
-}
-
-.content-panel input[type="search"] {
-  width: min(240px, 40%);
-  height: 30px;
-  padding: 0 var(--space-2);
-  border: 1px solid var(--border-strong);
-  border-radius: var(--radius-small);
-  background: var(--surface-primary);
-  color: var(--text-primary);
-}
-
-.content-panel > header div {
-  display: flex;
-  align-items: baseline;
   gap: var(--space-2);
 }
-
-.content-panel > header strong {
-  font-size: 13px;
-  font-weight: 600;
+.content-panel > header {
+  justify-content: space-between;
+  min-height: 54px;
+  padding: 0 var(--space-4);
+  border-bottom: 1px solid var(--border-subtle);
 }
-
-.content-panel > header span {
+.table-title strong { font-size: var(--font-size-heading); font-weight: 600; }
+.table-title span { color: var(--text-secondary); font-size: 12px; }
+.table-title .selection { color: var(--accent); }
+.search {
+  width: clamp(185px, 29%, 300px);
+  height: 31px;
+  padding: 0 9px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-small);
+  background: var(--surface-secondary);
   color: var(--text-secondary);
-  font-size: 11px;
+  cursor: text;
+}
+.search input {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  padding: 0;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 13px;
+  outline: none;
+}
+@media (max-height: 700px) {
+  .view { padding-block: 10px; row-gap: 9px; }
+  .summary-strip { min-height: 64px; }
+  .content-panel > header { min-height: 46px; }
+  .folder-pagination { padding-block: 6px; }
+  .migration-queue { max-height: 132px; }
 }
 
 .manual-copy {

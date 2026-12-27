@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { nextTick, onBeforeUnmount, ref, watch } from "vue";
+import AppIcon from "./AppIcon.vue";
 
 const props = withDefaults(
   defineProps<{
@@ -69,7 +70,7 @@ onBeforeUnmount(() => document.removeEventListener("keydown", onKeydown));
               <p v-if="description">{{ description }}</p>
             </div>
             <button class="close-button" type="button" aria-label="关闭" @click="close">
-              ×
+              <AppIcon name="close" :size="19" />
             </button>
           </header>
           <div class="dialog-content">
@@ -138,6 +139,7 @@ onBeforeUnmount(() => document.removeEventListener("keydown", onKeydown));
 
 .dialog-header p {
   margin-top: var(--space-1);
+  overflow-wrap: anywhere;
   color: var(--text-secondary);
   font-size: var(--font-size-small);
 }
@@ -149,6 +151,9 @@ onBeforeUnmount(() => document.removeEventListener("keydown", onKeydown));
 }
 
 .close-button {
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
   flex-shrink: 0;
   width: var(--control-height-small);
   height: var(--control-height-small);

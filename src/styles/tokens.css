@@ -12,16 +12,16 @@
   --font-family: inherit;
   --font-size-small: 12px;
   --font-size-body: 14px;
-  --font-size-title: 19px;
+  --font-size-title: 23px;
   --font-size-heading: 15px;
   --line-height-body: 1.5;
 
-  --radius-small: 4px;
-  --radius-medium: 7px;
-  --radius-large: 10px;
+  --radius-small: 7px;
+  --radius-medium: 11px;
+  --radius-large: 14px;
 
   --control-height-small: 28px;
-  --control-height: 34px;
+  --control-height: 36px;
   --control-height-large: 40px;
 
   --space-1: 4px;
@@ -31,11 +31,19 @@
   --space-5: 24px;
   --space-6: 32px;
 
-  --duration-fast: 120ms;
+  --duration-fast: 150ms;
   --duration-normal: 180ms;
   --ease-standard: cubic-bezier(0.2, 0, 0, 1);
 
-  --sidebar-width: 208px;
+  --sidebar-width: 204px;
   --header-height: 68px;
-  --status-height: 32px;
+  --status-height: 31px;
+}
+
+@media (max-width: 1100px) {
+  :root { --sidebar-width: 182px; --space-5: 16px; }
+}
+
+@media (max-height: 700px) {
+  :root { --control-height: 33px; --font-size-title: 21px; }
 }

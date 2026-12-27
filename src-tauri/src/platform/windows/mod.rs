@@ -1,5 +1,6 @@
 mod links;
 mod mft;
+pub(crate) mod restart_manager;
 mod system;
 
 pub use links::{

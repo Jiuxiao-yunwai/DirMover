@@ -13,6 +13,12 @@ export function formatBytes(bytes: number): string {
   return `${value.toFixed(digits)} ${units[unit] ?? "B"}`;
 }
 
+export function formatByteChange(change: number | null | undefined): string {
+  if (change == null) return "—";
+  if (change === 0) return "0 B";
+  return (change > 0 ? "+" : "−") + formatBytes(Math.abs(change));
+}
+
 export function formatInteger(value: number): string {
   return new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 0 }).format(value);
 }

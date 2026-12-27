@@ -30,11 +30,11 @@
 
 ```text
 main     2.4.0
-develop  2.4.0
-目标     2.4.0
+develop  2.5.0-dev.8
+目标     2.5.0
 ```
 
-生成预览版时，程序内版本和文件名都要包含完整开发版本号，例如 `DirMover_2.4.0-dev.6_portable.exe`。
+生成预览版时，程序内版本和文件名都要包含完整开发版本号，例如 `DirMover_2.5.0-dev.8_portable.exe`。
 
 ## 版本文件
 

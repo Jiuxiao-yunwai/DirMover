@@ -4,6 +4,9 @@
 mod windows;
 
 #[cfg(windows)]
+pub(crate) use windows::restart_manager;
+
+#[cfg(windows)]
 pub use windows::{
     allocated_size, allocation_unit, create_junction, drive_info, fixed_ntfs_drives,
     is_administrator, is_reparse_point, is_reparse_point_from_attributes, link_target, mark_hidden,

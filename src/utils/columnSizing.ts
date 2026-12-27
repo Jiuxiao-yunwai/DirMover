@@ -23,8 +23,8 @@ export const resizeColumnPair = (
   const neighbor = index === widths.length - 1 ? index - 1 : index + 1;
   if (neighbor < 0) return [...widths];
 
-  const minimumDelta = minimums[index] - widths[index];
-  const maximumDelta = widths[neighbor] - minimums[neighbor];
+  const minimumDelta = Math.min(0, minimums[index] - widths[index]);
+  const maximumDelta = Math.max(0, widths[neighbor] - minimums[neighbor]);
   const delta = Math.min(maximumDelta, Math.max(minimumDelta, requestedDelta));
   const resized = [...widths];
   resized[index] += delta;

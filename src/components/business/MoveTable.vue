@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { ref } from "vue";
+import { useColumnResize } from "@/composables/useColumnResize";
 import BaseContextMenu from "@/components/base/BaseContextMenu.vue";
 import PathCell from "./PathCell.vue";
 import AppIcon from "@/components/base/AppIcon.vue";
@@ -27,6 +28,7 @@ const emit = defineEmits<{
   target: [row: MoveRow];
 }>();
 
+const { table, columnStyle, resizeHandle } = useColumnResize([84, 95, 95, 70, 65, 92]);
 const menu = ref({ open: false, x: 0, y: 0, row: null as MoveRow | null });
 const showMenu = (event: MouseEvent, row: MoveRow): void => {
   event.preventDefault();
@@ -48,15 +50,15 @@ const invokeMenu = (action: "open" | "copy" | "repair" | "target"): void => {
 <template>
   <div class="table-shell">
     <div v-if="rows.length" class="table-scroll">
-      <table class="data-table">
+      <table ref="table" class="data-table">
         <thead>
           <tr>
-            <th class="status-column">状态</th>
-            <th>原位置</th>
-            <th>新位置</th>
-            <th class="time-column">迁移时间</th>
-            <th class="size-column" title="按当前目标目录的文件逻辑大小统计，跳过链接">逻辑大小</th>
-            <th class="actions-column">操作</th>
+            <th class="status-column" :style="columnStyle(0)">状态<span v-bind="resizeHandle(0, '状态')" /></th>
+            <th :style="columnStyle(1)">原位置<span v-bind="resizeHandle(1, '原位置')" /></th>
+            <th :style="columnStyle(2)">新位置<span v-bind="resizeHandle(2, '新位置')" /></th>
+            <th class="time-column" :style="columnStyle(3)">迁移时间<span v-bind="resizeHandle(3, '迁移时间')" /></th>
+            <th class="size-column" title="按当前目标目录的文件逻辑大小统计，跳过链接" :style="columnStyle(4)">逻辑大小<span v-bind="resizeHandle(4, '逻辑大小')" /></th>
+            <th class="actions-column" :style="columnStyle(5)">操作<span v-bind="resizeHandle(5, '操作')" /></th>
           </tr>
         </thead>
         <tbody>
@@ -135,7 +137,7 @@ const invokeMenu = (action: "open" | "copy" | "repair" | "target"): void => {
 .data-table td:first-child { white-space: normal; }
 .badge { white-space: normal; line-height: 16px; padding: 3px 7px; }
 .row-actions, .actions-column { text-align: center; }
-.data-table td.row-actions { padding-inline: 2px; }
+.data-table td.row-actions { padding-inline: 2px; white-space: normal; }
 .row-actions .base-button { padding: 0 7px; }
 .row-actions .is-subtle:enabled { color: var(--accent); }
 .row-actions .repair-action { color: var(--warning); background: var(--warning-subtle); border-color: transparent; }

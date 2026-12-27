@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { ref } from "vue";
+import { useColumnResize } from "@/composables/useColumnResize";
 import PathCell from "./PathCell.vue";
 import AppIcon from "@/components/base/AppIcon.vue";
 import BaseContextMenu from "@/components/base/BaseContextMenu.vue";
@@ -17,6 +18,7 @@ const emit = defineEmits<{
   open: [row: LinkRow];
   copy: [row: LinkRow];
 }>();
+const { table, columnStyle, resizeHandle } = useColumnResize([80, 95, 95, 68, 90]);
 const menu = ref({ open: false, x: 0, y: 0, row: null as LinkRow | null });
 const showMenu = (event: MouseEvent, row: LinkRow): void => {
   event.preventDefault();
@@ -38,14 +40,14 @@ const invokeMenu = (action: "open" | "copy"): void => {
 <template>
   <div class="table-shell">
     <div v-if="rows.length" class="table-scroll">
-      <table class="data-table">
+      <table ref="table" class="data-table">
         <thead>
           <tr>
-            <th class="kind-column">类型</th>
-            <th>链接位置</th>
-            <th>指向位置</th>
-            <th class="state-column">状态</th>
-            <th class="time-column">检测时间</th>
+            <th class="kind-column" :style="columnStyle(0)">类型<span v-bind="resizeHandle(0, '类型')" /></th>
+            <th :style="columnStyle(1)">链接位置<span v-bind="resizeHandle(1, '链接位置')" /></th>
+            <th :style="columnStyle(2)">指向位置<span v-bind="resizeHandle(2, '指向位置')" /></th>
+            <th class="state-column" :style="columnStyle(3)">状态<span v-bind="resizeHandle(3, '状态')" /></th>
+            <th class="time-column" :style="columnStyle(4)">检测时间<span v-bind="resizeHandle(4, '检测时间')" /></th>
           </tr>
         </thead>
         <tbody>

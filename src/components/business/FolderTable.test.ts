@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 
+import { nextTick } from "vue";
 import { shallowMount } from "@vue/test-utils";
 import { describe, expect, it } from "vitest";
 import FolderTable from "./FolderTable.vue";
@@ -84,6 +85,30 @@ describe("FolderTable multi-selection", () => {
     );
     expect(folderPercentage).toBeCloseTo((432 / 1162) * 100);
     expect(wrapper.find("table").attributes("style")).toBeUndefined();
+  });
+
+  it("drags narrow columns without sorting and resets them on double-click", async () => {
+    const wrapper = shallowMount(FolderTable, {
+      props: {
+        rows, selectedPaths: [], sortField: "name", sortDirection: "ascending", totalAllocatedBytes: 256,
+      },
+    });
+    const widths = [42, 170, 102, 138, 102, 78, 106];
+    wrapper.findAll("th").forEach((header, i) => {
+      header.element.getBoundingClientRect = () => ({ width: widths[i] }) as DOMRect;
+    });
+    const handle = wrapper.get('[aria-label="调整文件夹列宽度"]');
+    const column = wrapper.findAll<HTMLTableColElement>("col")[1].element;
+    handle.element.dispatchEvent(new MouseEvent("pointerdown", { clientX: 212 }));
+    window.dispatchEvent(new MouseEvent("pointermove", { clientX: 236 }));
+    window.dispatchEvent(new MouseEvent("pointerup"));
+    window.dispatchEvent(new MouseEvent("pointermove", { clientX: 220 }));
+    await nextTick();
+    expect(Number.parseFloat(column.style.width)).toBeCloseTo((194 / 738) * 100);
+    await handle.trigger("dblclick");
+    expect(column.style.width).toBe("");
+    expect(wrapper.emitted("sort")).toBeUndefined();
+    wrapper.unmount();
   });
 
   it("shows and sorts logical and local allocated sizes independently", async () => {

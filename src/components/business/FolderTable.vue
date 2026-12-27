@@ -1,10 +1,10 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref } from "vue";
+import { computed, ref } from "vue";
 import BaseContextMenu from "@/components/base/BaseContextMenu.vue";
 import AppIcon from "@/components/base/AppIcon.vue";
 import EmptyState from "@/components/base/EmptyState.vue";
 import type { FolderRow, SortDirection, SortField } from "@/types/domain";
-import { normalizeColumnRatios, resizeColumnPair } from "@/utils/columnSizing";
+import { useColumnResize } from "@/composables/useColumnResize";
 import { formatByteChange, formatBytes, formatInteger } from "@/utils/format";
 
 const props = defineProps<{
@@ -26,17 +26,13 @@ const emit = defineEmits<{
 }>();
 
 const menu = ref({ open: false, x: 0, y: 0, row: null as FolderRow | null });
-const table = ref<HTMLTableElement | null>(null);
-const columnRatios = ref<number[] | null>(null);
-const resizingColumn = ref<number | null>(null);
-const minimumColumnWidths = [36, 140, 100, 100, 100, 76, 98];
+const { table, columnStyle, resizeHandle } = useColumnResize([32, 95, 72, 90, 72, 60, 72]);
 const usageColumns = [
   { field: "bytes", label: "逻辑占用", hint: "文件压缩前的大小，包含已迁移目录在目标位置的文件" },
   { field: "allocatedBytes", label: "实际占用", hint: "当前扫描位置的磁盘占用，排除迁移目标位置的数据" },
   { field: "changeBytes", label: "较上次", hint: "实际占用与上次有效扫描的差值，首次扫描或数据不完整时显示 —" },
 ] as const;
 
-let stopPointerResize: (() => void) | null = null;
 const selectedSet = computed(() => new Set(props.selectedPaths));
 const allSelected = computed(
   () => props.rows.length > 0 && props.rows.every((row) => selectedSet.value.has(row.fullPath)),
@@ -74,68 +70,6 @@ const percentageLabel = (row: FolderRow): string => {
 const sortClass = computed(() =>
   props.sortDirection === "ascending" ? "ascending" : "descending",
 );
-const columnStyle = (index: number): { width: string } | undefined => {
-  const ratio = columnRatios.value?.[index];
-  return ratio ? { width: `${ratio * 100}%` } : undefined;
-};
-
-const measureColumnWidths = (): number[] => {
-  const headers = table.value?.querySelectorAll("thead th");
-  return minimumColumnWidths.map((minimum, index) =>
-    Math.max(minimum, headers?.[index]?.getBoundingClientRect().width ?? minimum),
-  );
-};
-
-const resizedWidths = (initial: number[], index: number, requestedDelta: number): number[] => {
-  return resizeColumnPair(initial, minimumColumnWidths, index, requestedDelta);
-};
-
-const startResize = (event: PointerEvent, index: number): void => {
-  event.preventDefault();
-  event.stopPropagation();
-  stopPointerResize?.();
-  const initial = measureColumnWidths();
-  const startX = event.clientX;
-  columnRatios.value = normalizeColumnRatios(initial);
-  resizingColumn.value = index;
-  const previousCursor = document.body.style.cursor;
-  const previousUserSelect = document.body.style.userSelect;
-  document.body.style.cursor = "col-resize";
-  document.body.style.userSelect = "none";
-
-  const move = (moveEvent: PointerEvent): void => {
-    columnRatios.value = normalizeColumnRatios(
-      resizedWidths(initial, index, moveEvent.clientX - startX),
-    );
-  };
-  const stop = (): void => {
-    window.removeEventListener("pointermove", move);
-    window.removeEventListener("pointerup", stop);
-    window.removeEventListener("pointercancel", stop);
-    document.body.style.cursor = previousCursor;
-    document.body.style.userSelect = previousUserSelect;
-    resizingColumn.value = null;
-    stopPointerResize = null;
-  };
-  stopPointerResize = stop;
-  window.addEventListener("pointermove", move);
-  window.addEventListener("pointerup", stop);
-  window.addEventListener("pointercancel", stop);
-};
-
-const resizeWithKeyboard = (index: number, delta: number): void => {
-  const initial = measureColumnWidths();
-  columnRatios.value = normalizeColumnRatios(resizedWidths(initial, index, delta));
-};
-
-const resetColumnWidths = (): void => {
-  stopPointerResize?.();
-  columnRatios.value = null;
-};
-
-onBeforeUnmount(() => {
-  stopPointerResize?.();
-});
 
 const showMenu = (event: MouseEvent, row: FolderRow): void => {
   event.preventDefault();
@@ -157,7 +91,7 @@ const invokeMenu = (action: "open" | "copy" | "history"): void => {
 <template>
   <div class="table-shell">
     <div v-if="rows.length > 0" class="table-scroll">
-      <table ref="table" class="data-table" :class="{ resizing: resizingColumn !== null }">
+      <table ref="table" class="data-table">
         <colgroup>
           <col class="selection-column-width" :style="columnStyle(0)" />
           <col class="folder-column-width" :style="columnStyle(1)" />
@@ -177,17 +111,7 @@ const invokeMenu = (action: "open" | "copy" | "history"): void => {
                 :indeterminate="someSelected"
                 @change="$emit('toggleAll')"
               />
-              <span
-                class="resize-handle"
-                role="separator"
-                tabindex="0"
-                aria-label="调整选择列宽度"
-                title="拖动调整列宽；双击恢复默认"
-                @pointerdown="startResize($event, 0)"
-                @keydown.left.prevent="resizeWithKeyboard(0, -12)"
-                @keydown.right.prevent="resizeWithKeyboard(0, 12)"
-                @dblclick.stop="resetColumnWidths"
-              />
+              <span v-bind="resizeHandle(0, '选择')" />
             </th>
             <th
               class="align-left folder-column"
@@ -208,17 +132,7 @@ const invokeMenu = (action: "open" | "copy" | "history"): void => {
                   aria-hidden="true"
                 />
               </button>
-              <span
-                class="resize-handle"
-                role="separator"
-                tabindex="0"
-                aria-label="调整文件夹列宽度"
-                title="拖动调整列宽；双击恢复默认"
-                @pointerdown="startResize($event, 1)"
-                @keydown.left.prevent="resizeWithKeyboard(1, -12)"
-                @keydown.right.prevent="resizeWithKeyboard(1, 12)"
-                @dblclick.stop="resetColumnWidths"
-              />
+              <span v-bind="resizeHandle(1, '文件夹')" />
             </th>
             <th
               v-for="(column, index) in usageColumns"
@@ -234,17 +148,7 @@ const invokeMenu = (action: "open" | "copy" | "history"): void => {
                   aria-hidden="true"
                 />
               </button>
-              <span
-                class="resize-handle"
-                role="separator"
-                tabindex="0"
-                :aria-label="`调整${column.label}列宽度`"
-                title="拖动调整列宽；双击恢复默认"
-                @pointerdown="startResize($event, index + 2)"
-                @keydown.left.prevent="resizeWithKeyboard(index + 2, -12)"
-                @keydown.right.prevent="resizeWithKeyboard(index + 2, 12)"
-                @dblclick.stop="resetColumnWidths"
-              />
+              <span v-bind="resizeHandle(index + 2, column.label)" />
             </th>
             <th
               :aria-sort="
@@ -264,17 +168,7 @@ const invokeMenu = (action: "open" | "copy" | "history"): void => {
                   aria-hidden="true"
                 />
               </button>
-              <span
-                class="resize-handle"
-                role="separator"
-                tabindex="0"
-                aria-label="调整文件数列宽度"
-                title="拖动调整列宽；双击恢复默认"
-                @pointerdown="startResize($event, 5)"
-                @keydown.left.prevent="resizeWithKeyboard(5, -12)"
-                @keydown.right.prevent="resizeWithKeyboard(5, 12)"
-                @dblclick.stop="resetColumnWidths"
-              />
+              <span v-bind="resizeHandle(5, '文件数')" />
             </th>
             <th
               :aria-sort="
@@ -294,17 +188,7 @@ const invokeMenu = (action: "open" | "copy" | "history"): void => {
                   aria-hidden="true"
                 />
               </button>
-              <span
-                class="resize-handle"
-                role="separator"
-                tabindex="0"
-                aria-label="调整状态列宽度"
-                title="拖动调整列宽；双击恢复默认"
-                @pointerdown="startResize($event, 6)"
-                @keydown.left.prevent="resizeWithKeyboard(6, -12)"
-                @keydown.right.prevent="resizeWithKeyboard(6, 12)"
-                @dblclick.stop="resetColumnWidths"
-              />
+              <span v-bind="resizeHandle(6, '状态')" />
             </th>
           </tr>
         </thead>
@@ -411,7 +295,6 @@ const invokeMenu = (action: "open" | "copy" | "history"): void => {
 .table-shell, .table-scroll { min-height: 0; height: 100%; }
 .table-scroll { overflow: hidden auto; scrollbar-gutter: stable; }
 th { text-align: right; }
-.data-table th { overflow: visible; }
 th[aria-sort="ascending"], th[aria-sort="descending"], th button:hover { color: var(--accent); }
 
 th button {
@@ -426,39 +309,6 @@ th button {
   color: inherit;
   background: transparent;
   text-align: inherit;
-}
-
-.resize-handle {
-  position: absolute;
-  z-index: 12;
-  top: 0;
-  right: -5px;
-  width: 10px;
-  height: 100%;
-  cursor: col-resize;
-  touch-action: none;
-}
-
-.resize-handle::after {
-  position: absolute;
-  top: 7px;
-  right: 4px;
-  bottom: 7px;
-  width: 2px;
-  border-radius: 1px;
-  background: transparent;
-  content: "";
-}
-
-.resize-handle:hover::after,
-.resize-handle:focus-visible::after,
-.resizing .resize-handle::after {
-  background: var(--accent);
-}
-
-.resize-handle:focus-visible {
-  outline: 1px solid var(--accent);
-  outline-offset: -2px;
 }
 
 .selection-column-width { width: 42px; }

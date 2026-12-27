@@ -27,6 +27,11 @@ describe("proportional column sizing", () => {
     );
   });
 
+  it("never reverses a drag when the window shrinks below a column minimum", () => {
+    expect(resizeColumnPair([130, 80], [90, 90], 0, 10)).toEqual([130, 80]);
+    expect(resizeColumnPair([80, 130], [90, 90], 0, -10)).toEqual([80, 130]);
+  });
+
   it("uses the previous column as the last column's resize partner", () => {
     expect(resizeColumnPair([42, 420, 140, 120, 160], minimums, 4, 20)).toEqual([
       42,

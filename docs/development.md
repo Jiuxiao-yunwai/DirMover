@@ -29,8 +29,8 @@
 当前周期：
 
 ```text
-main     2.4.0
-develop  2.5.0-dev.8
+main     2.5.0
+develop  2.5.0
 目标     2.5.0
 ```
 
